@@ -473,6 +473,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
                     Event::Paste(s) => app.on_paste(&s),
+                    Event::Mouse(m) => app.on_mouse(m),
                     // The resize clears the screen, images included.
                     Event::Resize(..) => app.gfx.reset(),
                     _ => {}
@@ -509,7 +510,16 @@ fn main() {
     }
     let mut terminal = ratatui::init();
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+    // Clicks reach pictures in the chat; text is then selected with shift
+    // (option in iTerm2) held. FERRUM_MOUSE=0 leaves the mouse to the terminal.
+    let mouse = std::env::var("FERRUM_MOUSE").map_or(true, |v| v != "0");
+    if mouse {
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+    }
     let result = run(&mut terminal, &mut app);
+    if mouse {
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+    }
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     ratatui::restore();
     app.save();

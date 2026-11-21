@@ -51,6 +51,12 @@ pub enum Kind {
     /// Slot i predicts position anchor + i + 1 with a Markov bias:
     /// `block_size` drafts.
     DSpark { rank: usize, confidence: bool },
+    /// Inkling 2's DSpark (llama.cpp's `dflash` GGUF with `dspark_fuse`):
+    /// mask slot i predicts position anchor + i (`block_size - 1` drafts),
+    /// corrected by a recurrent Markov head through the target's LM head.
+    /// The context is a per-layer softmax mix of the target features with
+    /// its own K/V projections, and some layers slide.
+    InklingSpark { rank: usize },
 }
 
 /// Draft architecture read from `config.json` or GGUF metadata.
@@ -75,6 +81,9 @@ pub struct DraftConfig {
     pub rope_scale: f32,
     /// DFlash2 convolution (kernel, group size).
     pub conv: Option<(usize, usize)>,
+    /// Per-layer sliding flags and their window, when only some layers
+    /// slide (Inkling DSpark); `window` is then None.
+    pub sliding: Option<(usize, Vec<bool>)>,
 }
 
 impl DraftConfig {
@@ -218,6 +227,7 @@ impl DraftConfig {
             inv_freq,
             rope_scale,
             conv,
+            sliding: None,
         })
     }
 
@@ -588,6 +598,11 @@ fn gguf_weight(
     format: Format,
 ) -> Result<Matrix> {
     let (g, info) = gguf_info(file, name, &[rows, cols])?;
+    if (format, info.type_id) == (Format::Bf16, 30) {
+        let mut raw = vec![0u8; info.byte_len];
+        file.read_tensor_into(&g, &mut raw)?;
+        return Matrix::from_ggml(d, &g, rows, cols, 30, &raw);
+    }
     let stored = matches!(
         (format, info.type_id),
         (Format::F32, 0) | (Format::Q4_0, 2) | (Format::Q8_0, 8)
@@ -628,6 +643,45 @@ struct Layer {
     down: Matrix,
     attn_conv: Option<Conv>,
     mlp_conv: Option<Conv>,
+    /// Inkling DSpark: this layer's context K/V projections.
+    ctx: Option<Context>,
+}
+
+/// An Inkling DSpark layer's view of the target features: a softmax mix of
+/// them, RMS-normed (`norm`), projected to K (normed by `k_norm`) and V.
+struct Context {
+    norm: Tensor,
+    k: Matrix,
+    v: Matrix,
+    k_norm: Tensor,
+}
+
+/// Inkling DSpark's recurrent head and what feeds it.
+struct Spark {
+    /// Per draft layer, then the head: softmax of `dspark_fuse`'s row, one
+    /// weight per target feature.
+    fuse: Vec<Tensor>,
+    /// Norm of the head's context mix.
+    norm: Tensor,
+    /// `[block, hidden]`: rows `1..` hold the mask embedding.
+    mask: Tensor,
+    /// `[padded vocab, rank]` Markov rows, looked up by the previous token.
+    w1: Matrix,
+    /// `[3 rank, 2 rank + 2 hidden]` and its bias: gate, candidate, latent.
+    joint: Matrix,
+    joint_b: Tensor,
+    /// `[hidden, rank]` and its bias: the latent's correction to a row.
+    out: Matrix,
+    out_b: Tensor,
+    /// The head's context: the mix at the last ingested position.
+    context: Tensor,
+    context_pos: Option<usize>,
+    /// `[2 rank + 2 hidden]`: state, Markov row, block row, context.
+    joint_in: Tensor,
+    joint_out: Tensor,
+    state: Tensor,
+    latent: Tensor,
+    corr: Tensor,
 }
 
 struct Markov {
@@ -681,13 +735,58 @@ struct Buffers {
 
 /// A drafter's weights, `bytes` of device memory.
 struct DraftWeights {
-    fc: Matrix,
-    hidden_norm: Tensor,
+    fc: Option<Matrix>,
+    hidden_norm: Option<Tensor>,
     norm: Tensor,
     layers: Vec<Layer>,
     markov: Option<Markov>,
     selector: Option<Selector>,
+    spark: Option<Spark>,
     bytes: usize,
+}
+
+/// Inkling DSpark's head weights (BF16, as stored) and its buffers.
+fn load_spark(l: &mut WeightLoader<'_>, c: &DraftConfig, rank: usize) -> Result<Spark> {
+    let (d, h) = (l.d, c.hidden);
+    let targets = c.target_layers.len();
+    let fuse = l
+        .src
+        .f32s("gguf:dspark_fuse.weight", &[c.layers + 1, targets])?;
+    let fuse = fuse
+        .chunks_exact(targets)
+        .map(|row| {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = row.iter().map(|&x| (x - max).exp()).collect();
+            let sum: f32 = e.iter().sum();
+            let w: Vec<f32> = e.iter().map(|x| x / sum).collect();
+            Tensor::from_f32(d, [targets], DType::F32, &w)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mask_embd = l.src.f32s("gguf:mask_embd.weight", &[h])?;
+    let mut mask = vec![0f32; c.block_size * h];
+    for row in mask.chunks_exact_mut(h).skip(1) {
+        row.copy_from_slice(&mask_embd);
+    }
+    let padded = l.src.shape("gguf:markov_w1.weight")?[0];
+    let joint_cols = 2 * rank + 2 * h;
+    let f = |dims: &[usize]| Tensor::zeros_resident(d, dims, DType::F32);
+    Ok(Spark {
+        norm: l.vector("gguf:dspark_norm.weight", h)?,
+        w1: l.matrix("gguf:markov_w1.weight", padded, rank, Format::Bf16)?,
+        joint: l.matrix("gguf:joint_proj.weight", 3 * rank, joint_cols, Format::Bf16)?,
+        joint_b: l.vector("gguf:joint_proj.bias", 3 * rank)?,
+        out: l.matrix("gguf:dspark_hidden_out.weight", h, rank, Format::Bf16)?,
+        out_b: l.vector("gguf:dspark_hidden_out.bias", h)?,
+        mask: Tensor::from_f32(d, [c.block_size, h], DType::F32, &mask)?,
+        fuse,
+        context: f(&[h])?,
+        context_pos: None,
+        joint_in: f(&[joint_cols])?,
+        joint_out: f(&[3 * rank])?,
+        state: f(&[rank])?,
+        latent: f(&[rank])?,
+        corr: f(&[h])?,
+    })
 }
 
 /// Read and encode the weights of `c` for a target of `target_hidden` and
@@ -707,8 +806,15 @@ fn load_weights(
     };
     let (h, hd) = (c.hidden, c.head_dim);
     let mut l = WeightLoader { d, src, bytes: 0 };
-    let fc = l.matrix("fc.weight", h, c.target_layers.len() * target_hidden, quant)?;
-    let hidden_norm = l.vector("hidden_norm.weight", h)?;
+    let inkling = matches!(c.kind, Kind::InklingSpark { .. });
+    let (fc, hidden_norm) = if inkling {
+        (None, None)
+    } else {
+        (
+            Some(l.matrix("fc.weight", h, c.target_layers.len() * target_hidden, quant)?),
+            Some(l.vector("hidden_norm.weight", h)?),
+        )
+    };
     let norm = l.vector("norm.weight", h)?;
     let mut layers = Vec::with_capacity(c.layers);
     for i in 0..c.layers {
@@ -729,6 +835,17 @@ fn load_weights(
             down: l.matrix(&n("mlp.down_proj.weight"), h, c.ffn, quant)?,
             attn_conv: l.conv(c.conv, &n("attention_conv"))?,
             mlp_conv: l.conv(c.conv, &n("mlp_conv"))?,
+            ctx: if inkling {
+                let g = |s: &str| format!("gguf:blk.{i}.{s}");
+                Some(Context {
+                    norm: l.vector(&g("dflare_norm.weight"), h)?,
+                    k: l.matrix(&g("attn_k_ctx.weight"), kv_rows, h, quant)?,
+                    v: l.matrix(&g("attn_v_ctx.weight"), kv_rows, h, quant)?,
+                    k_norm: l.vector(&g("attn_k_ctx_norm.weight"), hd)?,
+                })
+            } else {
+                None
+            },
         });
     }
     let markov = match c.kind {
@@ -760,6 +877,10 @@ fn load_weights(
         }),
         _ => None,
     };
+    let spark = match c.kind {
+        Kind::InklingSpark { rank } => Some(load_spark(&mut l, c, rank)?),
+        _ => None,
+    };
     Ok(DraftWeights {
         fc,
         hidden_norm,
@@ -767,6 +888,7 @@ fn load_weights(
         layers,
         markov,
         selector,
+        spark,
         bytes: l.bytes,
     })
 }
@@ -774,12 +896,13 @@ fn load_weights(
 pub struct DraftModel {
     pub config: DraftConfig,
     name: String,
-    fc: Matrix,
-    hidden_norm: Tensor,
+    fc: Option<Matrix>,
+    hidden_norm: Option<Tensor>,
     norm: Tensor,
     layers: Vec<Layer>,
     markov: Option<Markov>,
     selector: Option<Selector>,
+    spark: Option<Spark>,
     inv_freq: Tensor,
     ring: usize,
     window: usize,
@@ -823,6 +946,7 @@ impl DraftModel {
             layers,
             markov,
             selector,
+            spark,
             bytes: weight_bytes,
         } = load_weights(
             d,
@@ -848,7 +972,7 @@ impl DraftModel {
         let groups = c.conv.map_or(1, |(k, g)| 2 * k * (h / g));
         let rank = match c.kind {
             Kind::DSpark { rank, .. } | Kind::DFlash2 { rank, .. } => rank,
-            Kind::DFlash => 1,
+            Kind::DFlash | Kind::InklingSpark { .. } => 1,
         };
         let b = Buffers {
             g: f(&[chunk, h])?,
@@ -891,7 +1015,7 @@ impl DraftModel {
             match c.kind {
                 Kind::DFlash => "dflash",
                 Kind::DFlash2 { .. } => "dflash2",
-                Kind::DSpark { .. } => "dspark",
+                Kind::DSpark { .. } | Kind::InklingSpark { .. } => "dspark",
             },
             label
         );
@@ -905,6 +1029,7 @@ impl DraftModel {
             layers,
             markov,
             selector,
+            spark,
             ring,
             window,
             kc,
@@ -952,6 +1077,63 @@ impl DraftModel {
             &[x.binding()],
             &Params::default().u(n)?.0,
             [n.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            0,
+        )
+    }
+
+    /// `y = dst_offset`-shifted copy: rows of `width` from `src` into `dst`.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows(
+        &self,
+        d: &MetalDevice,
+        src: &Tensor,
+        dst: &Tensor,
+        rows: usize,
+        width: usize,
+        src_stride: usize,
+        dst_stride: usize,
+        dst_offset: usize,
+    ) -> Result<()> {
+        d.dispatch_hybrid(
+            "h_copy_rows",
+            &[src.binding()],
+            &[dst.binding()],
+            &Params::default()
+                .u(rows)?
+                .u(width)?
+                .u(src_stride)?
+                .u(dst_stride)?
+                .u(dst_offset)?
+                .0,
+            [(rows * width).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            0,
+        )
+    }
+
+    /// Inkling DSpark: `y = rmsnorm(sum_j w[j] x_j) * gamma` over the
+    /// target features `x` of `m` rows.
+    fn fuse(
+        &self,
+        d: &MetalDevice,
+        x: &Tensor,
+        w: &Tensor,
+        gamma: &Tensor,
+        y: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        let c = &self.config;
+        d.dispatch_hybrid(
+            "d_spark_fuse",
+            &[x.binding(), w.binding(), gamma.binding()],
+            &[y.binding()],
+            &Params::default()
+                .u(c.hidden)?
+                .u(c.target_layers.len())?
+                .f(c.eps)
+                .0,
+            [m, 1, 1],
             [256, 1, 1],
             0,
         )
@@ -1083,7 +1265,40 @@ impl DraftModel {
         let gate = rows(&b.gate, c.ffn)?;
         let up = rows(&b.up, c.ffn)?;
         let act = rows(&b.act, c.ffn)?;
-        HybridModel::get_rows(d, &t.weights.embedding, &ids, &x)?;
+        if let Some(spark) = &self.spark {
+            // The anchor's normed target embedding, then the mask rows.
+            let norm = &t
+                .weights
+                .inkling
+                .as_ref()
+                .expect("Inkling target")
+                .embedding_norm;
+            let row = rows(&b.tmp, h)?.view(0, [1, h])?;
+            HybridModel::get_rows(d, &t.weights.embedding, &ids.view(0, [1])?, &row)?;
+            d.dispatch_hybrid(
+                "h_rmsnorm",
+                &[row.binding(), norm.binding()],
+                &[x.view(0, [1, h])?.binding()],
+                &Params::default().u(h)?.f(t.config.eps).u(1)?.0,
+                [1, 1, 1],
+                [256, 1, 1],
+                0,
+            )?;
+            if m > 1 {
+                self.copy_rows(
+                    d,
+                    &spark.mask.view(h, [m - 1, h])?,
+                    &x.view(h, [m - 1, h])?,
+                    m - 1,
+                    h,
+                    h,
+                    h,
+                    0,
+                )?;
+            }
+        } else {
+            HybridModel::get_rows(d, &t.weights.embedding, &ids, &x)?;
+        }
         for (li, layer) in self.layers.iter().enumerate() {
             self.rmsnorm(d, &x, &layer.in_norm, &hn, m)?;
             let input = match &layer.attn_conv {
@@ -1112,6 +1327,10 @@ impl DraftModel {
                 c.rope_scale,
             )?;
             self.store_v(d, &v32, &b.vh, m, pos, 0)?;
+            let window = match &c.sliding {
+                Some((w, pattern)) if pattern[li] => (*w).min(self.window),
+                _ => self.window,
+            };
             d.dispatch_hybrid(
                 "d_attention",
                 &[
@@ -1130,7 +1349,8 @@ impl DraftModel {
                     .u(hd)?
                     .u(pos)?
                     .u(self.ring)?
-                    .u(self.window)?
+                    .u(window)?
+                    .u(usize::from(self.spark.is_some()))?
                     .0,
                 [c.heads, m, 1],
                 [128, 1, 1],
@@ -1174,6 +1394,9 @@ impl DraftModel {
         }
         self.rmsnorm(d, &x, &self.norm, &hn, m)?;
         let n = m - from;
+        if n == 0 {
+            return Ok(());
+        }
         let out = hn.view(from * h, [n, h])?;
         HybridModel::project(d, &self.head, &out, n, &b.logits.view(0, [n, self.vocab])?)
     }
@@ -1290,6 +1513,102 @@ impl DraftModel {
     /// the confidence head falls below the threshold. With `lattice`, the
     /// candidate rows first take each slot's top logits before the Markov
     /// bias (and the logit rows keep the chain's biased ones).
+    /// Inkling DSpark: one block pass, then per mask row the recurrent head
+    /// (llama.cpp's `build_inkling2_head`): the state takes a gated step on
+    /// `[state; w1[prev]; row; context]`, and the latent's correction is
+    /// added to the row before the target's LM head. `base + head(corr)`
+    /// equals `head(row + corr)`, and the soft cap keeps the argmax, so
+    /// each row takes one GEMV. `prev` is the greedy pick of the row before.
+    fn inkling_chain(
+        &mut self,
+        d: &MetalDevice,
+        t: &HybridModel,
+        pos: usize,
+        anchor: u32,
+        max: usize,
+    ) -> Result<Vec<u32>> {
+        let spark = self.spark.as_ref().expect("Inkling DSpark head");
+        // Drafting needs the mix at the position before the anchor.
+        if pos == 0 || spark.context_pos != Some(pos - 1) {
+            return Ok(Vec::new());
+        }
+        let c = &self.config;
+        let (h, rank) = (c.hidden, spark.state.numel());
+        let joint_cols = spark.joint_in.numel();
+        let mut tokens = vec![c.mask_token; max + 1];
+        tokens[0] = anchor;
+        let first = Tensor::from_le_bytes(d, [1], DType::F32, &anchor.to_le_bytes())?;
+        let e = d.execution_with_shared_encoder(true)?;
+        self.block(d, t, &tokens, pos, max + 1)?;
+        t.fill_zero(d, &spark.state)?;
+        self.copy_rows(
+            d,
+            &spark.context,
+            &spark.joint_in,
+            1,
+            h,
+            h,
+            joint_cols,
+            2 * rank + h,
+        )?;
+        let logits = self.b.logits.view(0, [1, self.vocab])?;
+        for i in 1..=max {
+            let prev = if i == 1 {
+                first.clone()
+            } else {
+                self.b.ids.view(i - 2, [1])?
+            };
+            self.copy_rows(
+                d,
+                &spark.state,
+                &spark.joint_in,
+                1,
+                rank,
+                rank,
+                joint_cols,
+                0,
+            )?;
+            HybridModel::get_rows(d, &spark.w1, &prev, &spark.joint_in.view(rank, [1, rank])?)?;
+            let row = self.b.hn.view(i * h, [1, h])?;
+            self.copy_rows(d, &row, &spark.joint_in, 1, h, h, joint_cols, 2 * rank)?;
+            HybridModel::project(
+                d,
+                &spark.joint,
+                &spark.joint_in.view(0, [1, joint_cols])?,
+                1,
+                &spark.joint_out.view(0, [1, 3 * rank])?,
+            )?;
+            d.dispatch_hybrid(
+                "d_spark_rnn",
+                &[spark.joint_out.binding(), spark.joint_b.binding()],
+                &[spark.state.binding(), spark.latent.binding()],
+                &Params::default().u(rank)?.0,
+                [rank.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+            )?;
+            let corr = spark.corr.view(0, [1, h])?;
+            HybridModel::project(d, &spark.out, &spark.latent.view(0, [1, rank])?, 1, &corr)?;
+            self.add(d, &spark.corr, &spark.out_b, h)?;
+            self.add(d, &spark.corr, &row, h)?;
+            HybridModel::project(d, &self.head, &corr, 1, &logits)?;
+            d.dispatch_hybrid(
+                "h_argmax",
+                &[logits.binding()],
+                &[self.b.ids.view(i - 1, [1])?.binding()],
+                &Params::default().u(self.vocab)?.0,
+                [1, 1, 1],
+                [1024, 1, 1],
+                0,
+            )?;
+        }
+        e.finish()?;
+        Ok(self.b.ids.to_f32()[..max]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect())
+    }
+
     fn dspark_chain(
         &self,
         d: &MetalDevice,
@@ -1557,6 +1876,20 @@ fn check_target(c: &DraftConfig, t: &HybridConfig) -> Result<()> {
             "mask token beyond the target vocabulary".into(),
         ));
     }
+    let inkling = matches!(c.kind, Kind::InklingSpark { .. });
+    if inkling != t.inkling.is_some() {
+        return Err(Error::Config(if inkling {
+            "an Inkling 2 DSpark drafter needs an Inkling 2 target".into()
+        } else {
+            "Inkling 2 drafts only with its own DSpark drafter or prompt lookup".into()
+        }));
+    }
+    // Its last feature is the target's output-normed final state.
+    if inkling && c.target_layers.last() != Some(&(t.layers - 1)) {
+        return Err(Error::Config(
+            "Inkling DSpark's last feature must be the final state".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1577,7 +1910,7 @@ fn widen_block(c: &mut DraftConfig, block: Option<usize>) -> Result<()> {
     let Some(block) = block.filter(|&b| b != c.block_size) else {
         return Ok(());
     };
-    if matches!(c.kind, Kind::DSpark { .. }) {
+    if matches!(c.kind, Kind::DSpark { .. } | Kind::InklingSpark { .. }) {
         return Err(Error::Config("DSpark keeps its trained block".into()));
     }
     if !(c.block_size..=32).contains(&block) {
@@ -1599,9 +1932,22 @@ fn state_bytes(c: &DraftConfig, t: &HybridConfig, ring: usize, chunk: usize) -> 
     let groups = c.conv.map_or(1, |(k, g)| 2 * k * (c.hidden / g));
     let rank = match c.kind {
         Kind::DSpark { rank, .. } | Kind::DFlash2 { rank, .. } => rank,
-        Kind::DFlash => 1,
+        Kind::DFlash | Kind::InklingSpark { .. } => 1,
     };
-    c.layers * 2 * page(ring * kvw * 2)
+    // Inkling DSpark: fuse weights, mask rows and the recurrent head's buffers.
+    let spark = match c.kind {
+        Kind::InklingSpark { rank } => {
+            (c.layers + 1) * page(c.target_layers.len() * 4)
+                + f(block * c.hidden)
+                + 2 * f(c.hidden)
+                + f(2 * rank + 2 * c.hidden)
+                + f(3 * rank)
+                + 2 * f(rank)
+        }
+        _ => 0,
+    };
+    spark
+        + c.layers * 2 * page(ring * kvw * 2)
         + page(ring * 4)
         + page(c.inv_freq.len() * 4)
         + 2 * f(chunk * c.hidden)
@@ -1646,8 +1992,17 @@ impl DraftModel {
             Source::Gguf(file) => {
                 for (name, info) in file.tensors() {
                     let dims = &info.dimensions;
-                    weights += if gguf::host_tensor(name) || gguf::target_tensor(name) {
+                    // Inkling DSpark's fuse table and mask row are read on
+                    // the host (their device copies are state); its head
+                    // stays BF16.
+                    let host = matches!(name.as_str(), "dspark_fuse.weight" | "mask_embd.weight");
+                    weights += if gguf::host_tensor(name) || gguf::target_tensor(name) || host {
                         0
+                    } else if info.type_id == 30
+                        && dims.len() == 2
+                        && matches!(config.kind, Kind::InklingSpark { .. })
+                    {
+                        page(dims[0] * dims[1] * 2)
                     } else if dims.len() == 2 && dims[1] > 1 {
                         let (rows, cols) = (dims[1], dims[0]);
                         let q8 = name.contains("conv_proj") || name.starts_with("selector_");
@@ -1725,21 +2080,34 @@ impl Drafter for DraftModel {
         // Only the last `ring` rows can matter to a future draft.
         let skip = r.saturating_sub(self.ring);
         let (r, pos) = (r - skip, pos + skip);
+        if r == 0 {
+            return Ok(());
+        }
         let e = d.execution_with_shared_encoder(true)?;
         let f = features.view(skip * fw, [r, fw])?;
         let g = self.b.g.view(0, [r, h])?;
         let gn = self.b.gn.view(0, [r, h])?;
         let kx = self.b.kx.view(0, [r, kvw])?;
         let vx = self.b.vx.view(0, [r, kvw])?;
-        HybridModel::project(d, &self.fc, &f, r, &g)?;
-        self.rmsnorm(d, &g, &self.hidden_norm, &gn, r)?;
+        if let (Some(fc), Some(norm)) = (&self.fc, &self.hidden_norm) {
+            HybridModel::project(d, fc, &f, r, &g)?;
+            self.rmsnorm(d, &g, norm, &gn, r)?;
+        }
         for (i, layer) in self.layers.iter().enumerate() {
-            HybridModel::project(d, &layer.k, &gn, r, &kx)?;
-            HybridModel::project(d, &layer.v, &gn, r, &vx)?;
+            let (k, v, k_norm) = match (&layer.ctx, &self.spark) {
+                (Some(ctx), Some(spark)) => {
+                    // Each layer mixes the target features its own way.
+                    self.fuse(d, &f, &spark.fuse[i], &ctx.norm, &gn, r)?;
+                    (&ctx.k, &ctx.v, &ctx.k_norm)
+                }
+                _ => (&layer.k, &layer.v, &layer.k_norm),
+            };
+            HybridModel::project(d, k, &gn, r, &kx)?;
+            HybridModel::project(d, v, &gn, r, &vx)?;
             self.prep(
                 d,
                 &kx,
-                &layer.k_norm,
+                k_norm,
                 &self.kc[i],
                 c.kv_heads,
                 r,
@@ -1749,7 +2117,23 @@ impl Drafter for DraftModel {
             )?;
             self.store_v(d, &vx, &self.vc[i], r, pos, self.ring)?;
         }
-        e.finish()
+        if let Some(spark) = &self.spark {
+            // The recurrent head reads the last committed position's mix.
+            let last = f.view((r - 1) * fw, [1, fw])?;
+            self.fuse(
+                d,
+                &last,
+                &spark.fuse[c.layers],
+                &spark.norm,
+                &spark.context,
+                1,
+            )?;
+        }
+        e.finish()?;
+        if let Some(spark) = &mut self.spark {
+            spark.context_pos = Some(pos + r - 1);
+        }
+        Ok(())
     }
 
     fn draft(
@@ -1767,6 +2151,7 @@ impl Drafter for DraftModel {
         }
         match c.kind {
             Kind::DSpark { .. } => self.dspark_chain(d, t, pos, anchor, max, false),
+            Kind::InklingSpark { .. } => self.inkling_chain(d, t, pos, anchor, max),
             Kind::DFlash => {
                 let mut tokens = vec![c.mask_token; max + 1];
                 tokens[0] = anchor;
@@ -1822,6 +2207,14 @@ impl Drafter for DraftModel {
             log_softmax(scored).into_iter().map(|c| c.1).collect()
         };
         match c.kind {
+            // Inkling targets refuse trees; its chain is the only shape.
+            Kind::InklingSpark { .. } => Ok(DraftTree::chain(&self.inkling_chain(
+                d,
+                t,
+                pos,
+                anchor,
+                max.min(budget),
+            )?)),
             Kind::DSpark { .. } => {
                 // The chain's confidence cut bounds the depth.
                 let chain = self.dspark_chain(d, t, pos, anchor, max, true)?;

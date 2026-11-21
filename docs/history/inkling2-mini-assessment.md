@@ -92,6 +92,14 @@ Results and gaps: [models.md](../models.md#inkling-2-mini), raw logs in [measure
 - **Effort.** At level 0 the model still reasons, under llama.cpp too (identical greedy reply). With thinking off and no tools, Ferrum now opens the reply as text. The TUI's Effort setting lists the levels each template names, and the TUI's catalog now admits `inkling2` (it had been greyed out: architecture list, pre-tokenizer, NVFP4 and the BF16 projections).
 - **Long context.** Needle tests pass at 53k and 105k tokens. llama.cpp runs out of memory at a 64K depth on this Mac, where Ferrum decodes at 14.7 tok/s.
 
+## 2026-11-21, evening: DSpark, kernels, prefill attention
+
+- **DSpark.** Unsloth's drafter is llama.cpp's `dflash` GGUF with a `dspark_fuse` table: it reads visits 4, 22 and 40 and the final hidden state, mixes them per draft layer, and finishes with a rank-256 recurrent head. At 2 drafts per step it accepts 2.11 tokens and runs 1.12× faster than plain decoding. More drafts did not pay: the verify costs too much per row.
+- **Decode and verify.** A KV head's 3 query heads were sharing a kernel sized for 8, so a `_g4` variant halves its rows: decode attention at 64K went from 28.6 to 18.8 ms per step. Verify widths now run one pass per expert over every row routed to it (`h_mvb_id`), and the controller output is tiled: a 3-row verify went from 67.7 to 59.2 ms.
+- **Prefill attention.** At 64K keys a global layer's staged attention took 110 ms for 512 rows. Taking out the softmax or the K/V loads each saved about 40%, and both together about 60%, so no single part was the limit. Occupancy was: 32-key blocks halve the threadgroup memory and gave 1.23×. Sharing K/V tiles among a KV head's query heads and rotating the softmax columns were both slower. On Qwen3.6 and Spark the 32-key blocks cost 1–2% of prefill, so only the `_rel` kernels use them. Inkling's KLD moved from 0.00202 to 0.00217 with them: rounding, as with every earlier change of attention path.
+
+Numbers and logs: [measurements/inkling2](../measurements/inkling2/README.md#speed-work-21-november-later).
+
 ## Sources
 
 - https://thinkingmachines.ai/news/inkling-2-mini/

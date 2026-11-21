@@ -822,6 +822,8 @@ pub struct Chat {
     pub thumbs: preview::Thumbs,
     /// Kitty image placements the last draw asked for.
     pub wants: RefCell<Vec<preview::Want>>,
+    /// Where the last draw put each picture, for clicks.
+    pub hits: RefCell<Vec<(Rect, PathBuf)>>,
     /// Show images and videos inline (`/previews on|off`).
     pub inline: bool,
     /// Token limits for the images of the next messages (`/detail`).
@@ -835,11 +837,68 @@ pub struct Chat {
 const INLINE_ROWS: u16 = 14;
 const STRIP_ROWS: u16 = 8;
 
+/// Most pictures shown for one reply or tool call.
+const MAX_NAMED: usize = 6;
+
+/// Pictures a reply or a tool names that exist on disk: Markdown `![](…)`
+/// targets, quoted or bare paths and `file://` URLs, relative ones against
+/// `base`. Paths with spaces are found only inside quotes or brackets.
+fn named_images<'a>(texts: impl IntoIterator<Item = &'a str>, base: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for text in texts {
+        let quoted = text
+            .split(['"', '`', '(', ')', '<', '>', '[', ']', '\''])
+            .skip(1)
+            .step_by(2);
+        let words = text.split(|c: char| c.is_whitespace() || "\"`()<>[]',;|".contains(c));
+        for word in quoted.chain(words) {
+            if out.len() == MAX_NAMED {
+                return out;
+            }
+            let word = word.trim().trim_end_matches(['.', ':', '!', '?', '*']);
+            let word = word.strip_prefix("file://").unwrap_or(word);
+            if word.is_empty() || !attach::is_image(Path::new(word)) {
+                continue;
+            }
+            let path = expand(word);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                base.join(path)
+            };
+            let shown = path.display().to_string();
+            if path.is_file() && !out.contains(&shown) {
+                out.push(shown);
+            }
+        }
+    }
+    out
+}
+
+/// The texts of a tool call that may name a picture to show: its path
+/// arguments, and the result of a tool that makes pictures. File contents,
+/// commands and listings are left out, so a directory listing shows none.
+fn picture_texts(tool: &ToolView) -> Vec<&str> {
+    let mut out = Vec::new();
+    for key in ["path", "paths", "image", "images", "file", "output"] {
+        match tool.args.get(key) {
+            Some(Json::String(s)) => out.push(s.as_str()),
+            Some(Json::Array(a)) => out.extend(a.iter().filter_map(Json::as_str)),
+            _ => {}
+        }
+    }
+    if tool.name == crate::imagetool::NAME {
+        out.push(&tool.output);
+    }
+    out
+}
+
 /// A picture laid out in the transcript.
 #[derive(Clone)]
 struct InlinePic {
     line: usize,
     thumb: std::rc::Rc<preview::Thumb>,
+    path: PathBuf,
     cols: u16,
     rows: u16,
 }
@@ -855,23 +914,22 @@ struct Rendered {
 /// without its text changing (streaming, running tools, loading previews).
 fn turn_key(chat: &Chat, turn: &Turn, prev: Option<Role>, width: usize) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let stable = match turn.role {
-        Role::Assistant => turn.done,
-        Role::Tool => turn.tool.as_ref().is_some_and(|t| {
-            matches!(
-                t.state,
-                ToolState::Ok | ToolState::Failed | ToolState::Denied
-            )
-        }),
-        Role::Note => true,
-        Role::User => {
-            !chat.inline
-                || !turn
-                    .files
-                    .iter()
-                    .any(|f| preview::previewable(Path::new(f)))
-        }
-    };
+    let pictures = chat.inline
+        && turn
+            .files
+            .iter()
+            .any(|f| preview::previewable(Path::new(f)));
+    let stable = !pictures
+        && match turn.role {
+            Role::Assistant => turn.done,
+            Role::Tool => turn.tool.as_ref().is_some_and(|t| {
+                matches!(
+                    t.state,
+                    ToolState::Ok | ToolState::Failed | ToolState::Denied
+                )
+            }),
+            Role::Note | Role::User => true,
+        };
     if !stable {
         return None;
     }
@@ -1012,6 +1070,7 @@ impl Chat {
             resume: None,
             preview: None,
             thumbs: Default::default(),
+            hits: Default::default(),
             wants: RefCell::new(Vec::new()),
             inline: true,
             image_detail: ImageBudget::default(),
@@ -1211,6 +1270,29 @@ impl Chat {
         });
     }
 
+    /// The folder relative paths in replies and tool calls are read against.
+    fn base_dir(&self) -> PathBuf {
+        match &self.sandbox {
+            Some(sb) => sb.workspace.clone(),
+            None => expand(&self.workspace),
+        }
+    }
+
+    /// Show the pictures a finished reply or tool call names.
+    fn name_images(&mut self, idx: usize) {
+        let base = self.base_dir();
+        let Some(turn) = self.turns.get_mut(idx) else {
+            return;
+        };
+        if !turn.files.is_empty() || !matches!(turn.role, Role::Assistant | Role::Tool) {
+            return;
+        }
+        turn.files = match &turn.tool {
+            Some(tool) => named_images(picture_texts(tool), &base),
+            None => named_images([turn.content.as_str()], &base),
+        };
+    }
+
     pub fn sandbox(&mut self) -> Result<Sandbox, String> {
         if self.sandbox.is_none() {
             let mut sb = Sandbox::new(&self.workspace, self.network)?;
@@ -1331,6 +1413,7 @@ impl Chat {
             t.done = true;
             t.stats = Some(stats.clone());
         }
+        self.name_images(self.turns.len().saturating_sub(1));
         let mut reply = json!({"role": "assistant", "content": d.content});
         if let Some(r) = d.reasoning {
             reply["reasoning_content"] = Json::String(r);
@@ -1492,6 +1575,9 @@ impl Chat {
             t.state = if ok { ToolState::Ok } else { ToolState::Failed };
             t.output = out.clone();
             t.secs = secs;
+        }
+        if ok {
+            self.name_images(idx);
         }
         self.tool_message(idx, &out, image);
         let question = self
@@ -1826,6 +1912,16 @@ impl Chat {
         {
             self.workspace = w.to_string();
             self.sandbox = None;
+        }
+        // Sessions saved before replies and tools kept their pictures.
+        for idx in 0..self.turns.len() {
+            let ok = self.turns[idx]
+                .tool
+                .as_ref()
+                .is_none_or(|t| t.state == ToolState::Ok);
+            if ok {
+                self.name_images(idx);
+            }
         }
         if let Some(a) = self.agent.as_mut() {
             if let Ok(mut g) = a.shared.lock() {
@@ -2277,6 +2373,27 @@ impl Chat {
         }
     }
 
+    /// Select `path` in a Finder window.
+    fn reveal(&mut self, path: &Path) {
+        let shown = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match shown {
+            Ok(_) => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                self.flash(
+                    format!("showing {} in Finder", name.to_string_lossy()),
+                    true,
+                )
+            }
+            Err(e) => self.flash(format!("could not open Finder: {e}"), false),
+        }
+    }
+
     fn scroll(&mut self, up: bool, amount: usize) {
         let top = if self.follow {
             self.max_top.get()
@@ -2294,6 +2411,44 @@ impl Chat {
 }
 
 impl App {
+    /// The wheel scrolls the transcript (elsewhere it moves like the arrow
+    /// keys); a click on a picture shows its file in Finder.
+    pub fn on_mouse(&mut self, m: crossterm::event::MouseEvent) {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let chat = self.chat.as_mut().filter(|_| self.screen == Screen::Chat);
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                match chat {
+                    Some(chat) if chat.preview.is_none() && chat.resume.is_none() => {
+                        chat.scroll(up, 3)
+                    }
+                    _ => self.on_key(KeyEvent::new(
+                        if up { KeyCode::Up } else { KeyCode::Down },
+                        KeyModifiers::NONE,
+                    )),
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(chat) = chat else { return };
+                let at = ratatui::layout::Position::new(m.column, m.row);
+                let path = match &chat.preview {
+                    Some(p) => Some(p.path().to_path_buf()),
+                    None => chat
+                        .hits
+                        .borrow()
+                        .iter()
+                        .find(|(r, _)| r.contains(at))
+                        .map(|(_, p)| p.clone()),
+                };
+                if let Some(path) = path {
+                    chat.reveal(&path);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn leave_chat(&mut self) {
         if let Some(chat) = self.chat.take() {
             chat.persist();
@@ -2611,13 +2766,14 @@ impl App {
         let rows = wrap_rows(&chat.input, input_w);
         let input_rows = rows.len().clamp(1, 6) as u16;
         chat.wants.borrow_mut().clear();
+        chat.hits.borrow_mut().clear();
         let chips_h = u16::from(!chat.attachments.is_empty());
-        let pending: Vec<std::rc::Rc<preview::Thumb>> = if chat.inline {
+        let pending: Vec<(&Path, std::rc::Rc<preview::Thumb>)> = if chat.inline {
             chat.attachments
                 .iter()
                 .filter(|a| preview::previewable(&a.full))
                 .filter_map(|a| match chat.thumbs.get(&a.full) {
-                    preview::Slot::Ready(t) => Some(t),
+                    preview::Slot::Ready(t) => Some((a.full.as_path(), t)),
                     _ => None,
                 })
                 .collect()
@@ -2693,22 +2849,26 @@ impl App {
             // Attachments waiting to be sent, side by side.
             let strip = col(strip);
             let mut x = strip.x + 1;
-            for thumb in &pending {
+            for (path, thumb) in &pending {
                 let room = (strip.x + strip.width).saturating_sub(x);
                 if room < 4 {
                     break;
                 }
                 let (cols, rows) = thumb.size(chat.thumbs.mode, room, strip_h);
+                let y = strip.y + strip_h - rows;
                 preview::render(
                     f,
                     chat.thumbs.mode,
                     &chat.wants,
                     thumb.id,
                     &thumb.pic,
-                    (x, (strip.y + strip_h - rows) as i32),
+                    (x, y as i32),
                     (cols, rows),
                     strip,
                 );
+                chat.hits
+                    .borrow_mut()
+                    .push((Rect::new(x, y, cols, rows), path.to_path_buf()));
                 x += cols + 2;
             }
         }
@@ -3235,6 +3395,17 @@ impl App {
         for p in &pics {
             // Past the "▌ " bar.
             let y = text_area.y as i32 + p.line as i32 - top as i32;
+            let shown_top = y.max(text_area.y as i32);
+            let shown_bottom = (y + p.rows as i32).min(text_area.bottom() as i32);
+            if shown_top < shown_bottom {
+                let at = Rect::new(
+                    text_area.x + 2,
+                    shown_top as u16,
+                    p.cols,
+                    (shown_bottom - shown_top) as u16,
+                );
+                chat.hits.borrow_mut().push((at, p.path.clone()));
+            }
             preview::render(
                 f,
                 chat.thumbs.mode,
@@ -3439,39 +3610,6 @@ impl App {
                         Span::styled(format!("⊕ {chip}"), Style::new().fg(GOLD)),
                     ]));
                 }
-                let bar = || Span::styled("▌ ", Style::new().fg(GOLD));
-                let media = turn.files.iter().map(Path::new);
-                for path in media.filter(|p| chat.inline && preview::previewable(p)) {
-                    match chat.thumbs.get(path) {
-                        preview::Slot::Ready(thumb) => {
-                            let room = width.saturating_sub(3).min(u16::MAX as usize) as u16;
-                            let (cols, rows) = thumb.size(chat.thumbs.mode, room, INLINE_ROWS);
-                            pics.push(InlinePic {
-                                line: out.len(),
-                                thumb: thumb.clone(),
-                                cols,
-                                rows,
-                            });
-                            for _ in 0..rows {
-                                out.push(Line::from(bar()));
-                            }
-                            if thumb.video {
-                                out.push(Line::from(vec![
-                                    bar(),
-                                    Span::styled("▶ ctrl-o to play", Style::new().fg(DIM)),
-                                ]));
-                            }
-                        }
-                        preview::Slot::Loading => out.push(Line::from(vec![
-                            bar(),
-                            Span::styled(
-                                format!("{} loading preview", spinner(t)),
-                                Style::new().fg(DIM),
-                            ),
-                        ])),
-                        preview::Slot::Failed => {}
-                    }
-                }
             }
             Role::Note => {
                 let style = Style::new().fg(DIM).add_modifier(Modifier::ITALIC);
@@ -3566,6 +3704,64 @@ impl App {
                 }
             }
         }
+        // Pictures: pasted with a user message, or named in a reply or a
+        // tool's call or result.
+        let bar = || match turn.role {
+            Role::User => Span::styled("▌ ", Style::new().fg(GOLD)),
+            _ => indent(),
+        };
+        let media: Vec<&Path> = turn
+            .files
+            .iter()
+            .map(Path::new)
+            .filter(|p| chat.inline && preview::previewable(p))
+            .collect();
+        // A reply's pictures go under its text, above its speed line.
+        let footer = (turn.role == Role::Assistant && turn.stats.is_some() && !media.is_empty())
+            .then(|| out.pop())
+            .flatten();
+        for path in media {
+            match chat.thumbs.get(path) {
+                preview::Slot::Ready(thumb) => {
+                    let room = width.saturating_sub(3).min(u16::MAX as usize) as u16;
+                    let (cols, rows) = thumb.size(chat.thumbs.mode, room, INLINE_ROWS);
+                    pics.push(InlinePic {
+                        line: out.len(),
+                        thumb: thumb.clone(),
+                        path: path.to_path_buf(),
+                        cols,
+                        rows,
+                    });
+                    for _ in 0..rows {
+                        out.push(Line::from(bar()));
+                    }
+                    let hint = if thumb.video {
+                        "▶ ctrl-o to play · click to show in Finder"
+                    } else {
+                        "click to show in Finder"
+                    };
+                    out.push(Line::from(vec![
+                        bar(),
+                        Span::styled(
+                            match path.file_name() {
+                                Some(name) => format!("{} · {hint}", name.to_string_lossy()),
+                                None => hint.to_string(),
+                            },
+                            Style::new().fg(FAINT),
+                        ),
+                    ]));
+                }
+                preview::Slot::Loading => out.push(Line::from(vec![
+                    bar(),
+                    Span::styled(
+                        format!("{} loading preview", spinner(t)),
+                        Style::new().fg(DIM),
+                    ),
+                ])),
+                preview::Slot::Failed => {}
+            }
+        }
+        out.extend(footer);
         (out, pics)
     }
 }
@@ -3605,6 +3801,45 @@ fn tool_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_pictures_a_reply_or_tool_names() {
+        let dir = std::env::temp_dir().join(format!("ferrum-named-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        for f in ["out/a.png", "b c.jpg", "d.gif", "notes.txt"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let abs = dir.join("d.gif").display().to_string();
+        let reply = format!(
+            "Saved ![chart](out/a.png). See \"b c.jpg\" and file://{abs}, not missing.png or notes.txt; out/a.png again."
+        );
+        let mut found = named_images([reply.as_str()], &dir);
+        found.sort();
+        let want: Vec<String> = ["b c.jpg", "d.gif", "out/a.png"]
+            .iter()
+            .map(|f| dir.join(f).display().to_string())
+            .collect();
+        assert_eq!(found, want);
+
+        // A tool shows the picture its path argument names, but not one
+        // its listing or file contents mention.
+        let mut tool = ToolView {
+            id: String::new(),
+            name: "view_image".into(),
+            args: Map::new(),
+            summary: String::new(),
+            state: ToolState::Ok,
+            output: "out/a.png".into(),
+            secs: 0.0,
+            started: None,
+        };
+        tool.args.insert("path".into(), json!("d.gif"));
+        tool.args
+            .insert("content".into(), json!("<img src=out/a.png>"));
+        let named = named_images(picture_texts(&tool), &dir);
+        assert_eq!(named, [dir.join("d.gif").display().to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_tool_reply_shows_its_picture_unless_the_prompt_is_full() {

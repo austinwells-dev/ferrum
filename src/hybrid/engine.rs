@@ -1327,12 +1327,11 @@ impl HybridModel {
                 c.layers
             )));
         }
-        // Inkling's stack captures no layer outputs, so only drafters that
-        // read none (prompt lookup) can run on it.
-        if c.inkling.is_some() && (!g.aux_layers.is_empty() || g.final_hidden) {
+        // Inkling captures visit outputs for its DSpark drafter; no
+        // drafter reads its final hidden state alone.
+        if c.inkling.is_some() && g.final_hidden {
             return Err(Error::Config(
-                "Inkling 2 speculates with prompt lookup only; no drafter model reads its layers yet"
-                    .into(),
+                "Inkling 2 drafts with prompt lookup or its DSpark drafter".into(),
             ));
         }
         *self.spec.borrow_mut() = None;
@@ -2029,7 +2028,8 @@ impl HybridModel {
                 ));
             }
             let tapes = spec.filter(|_| verify).map(|s| s.tape_ink.as_slice());
-            self.inkling_layers(d, &s, state, &x0, &xn, m, pos, tapes)?;
+            let features = spec.and_then(|sp| sp.features.as_ref().map(|f| (sp.aux.as_slice(), f)));
+            self.inkling_layers(d, &s, state, &x0, &xn, m, pos, tapes, features)?;
         } else if self.weights.hc_head.is_some() {
             if tree.is_some() {
                 return Err(Error::Parameter(
@@ -2631,7 +2631,11 @@ impl HybridModel {
                 &args,
                 [m.div_ceil(64), c.heads, 1],
                 [128, 1, 1],
-                64 * 64 * 4 + 64 * 64 * 2 + 3 * 64 * 4,
+                if rel.is_some() {
+                    STAGED_FLASH_REL_SHARED
+                } else {
+                    STAGED_FLASH_SHARED
+                },
             );
         }
         let reduce = |args: &[u8]| {
@@ -2667,9 +2671,11 @@ impl HybridModel {
             let splits = keys.div_ceil(keys_per_split);
             let args = fa(keys_per_split, splits)?;
             let name = match (q8, wide) {
-                _ if rel.is_some() => match q8 {
-                    true => "h_attn_decode_q8_d128_rel",
-                    false => "h_attn_decode_d128_rel",
+                _ if rel.is_some() => match (q8, group <= 4) {
+                    (true, true) => "h_attn_decode_q8_d128_rel_g4",
+                    (false, true) => "h_attn_decode_d128_rel_g4",
+                    (true, false) => "h_attn_decode_q8_d128_rel",
+                    (false, false) => "h_attn_decode_d128_rel",
                 },
                 (false, true) => "h_attn_decode",
                 (true, true) => "h_attn_decode_q8",
@@ -3155,10 +3161,37 @@ impl HybridModel {
         let ids = streamed.as_ref().map_or(&ids, |(t, _)| t);
         let table = streamed.as_ref().and_then(|(_, t)| t.as_ref());
         if identity {
-            Self::project_id(d, &f.gate_exps, xn, ids, routes, used, &gate)?;
-            Self::project_id(d, &f.up_exps, xn, ids, routes, used, &up)?;
+            // Verify widths: rows that picked the same expert read it once.
+            let grouped = streamed.is_none() && m > 1 && !exact_math();
+            let offsets = ms.offsets.view(0, [experts + 1])?;
+            let sorted = ms.sorted.view(0, [routes])?;
+            if grouped {
+                d.dispatch_hybrid(
+                    "h_moe_map",
+                    &[ids.binding()],
+                    &[
+                        offsets.binding(),
+                        sorted.binding(),
+                        ms.position.view(0, [routes])?.binding(),
+                    ],
+                    &Params::default().u(experts)?.u(routes)?.0,
+                    [1, 1, 1],
+                    [experts.min(1024), 1, 1],
+                    0,
+                )?;
+            }
+            let project = |w: &Matrix, x: &Tensor, x_div: usize, y: &Tensor| -> Result<()> {
+                if grouped
+                    && Self::project_mvb_id(d, w, x, &sorted, &offsets, routes, x_div, y)?.is_some()
+                {
+                    return Ok(());
+                }
+                Self::project_id(d, w, x, ids, routes, x_div, y)
+            };
+            project(&f.gate_exps, xn, used, &gate)?;
+            project(&f.up_exps, xn, used, &up)?;
             self.glu(d, &gate, &up, &act)?;
-            Self::project_id(d, &f.down_exps, &act, ids, routes, 1, &down)?;
+            project(&f.down_exps, &act, 1, &down)?;
         } else {
             let experts = table.map_or(experts, |&(_, k)| k);
             let offsets = ms.offsets.view(0, [experts + 1])?;
@@ -3269,6 +3302,66 @@ impl HybridModel {
             [32, simds, 1],
             shared,
         )
+    }
+
+    /// Small-batch expert GEMV over routes grouped by expert (`h_moe_map`'s
+    /// `sorted` and `offsets`): each expert's weights are read once for all
+    /// its routes. Same output layout as `project_id`; None when the format
+    /// has no such kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_mvb_id(
+        d: &MetalDevice,
+        w: &Matrix,
+        x: &Tensor,
+        sorted: &Tensor,
+        offsets: &Tensor,
+        routes: usize,
+        x_div: usize,
+        y: &Tensor,
+    ) -> Result<Option<()>> {
+        // Formats whose per-route GEMV is this same generic loop, and Q8_0
+        // (measured faster on Inkling 2). Hand-tuned per-route kernels win:
+        // IQ4_XS on Qwen3.6, 2 rows took 27.1 ms grouped against 22.8.
+        let name = match w.format {
+            Format::Q8_0 => "h_mvb_id_q8_0",
+            Format::Q2_0 => "h_mvb_id_q2_0",
+            Format::Q5_0 => "h_mvb_id_q5_0",
+            Format::Iq4Nl => "h_mvb_id_iq4_nl",
+            Format::Q3K => "h_mvb_id_q3_k",
+            Format::Nvfp4 => "h_mvb_id_nvfp4",
+            _ => return Ok(None),
+        };
+        let rows_e = w.expert_rows();
+        if y.numel() != routes * rows_e || x.numel() * x_div != routes * w.cols {
+            return Err(Error::Shape("expert projection geometry".into()));
+        }
+        let experts = offsets.numel() - 1;
+        let args = Params::default()
+            .u(w.cols)?
+            .u(rows_e)?
+            .u(routes)?
+            .u(w.row_bytes)?
+            .u(w.cols)?
+            .u(rows_e)?
+            .u(rows_e)?
+            .u(x_div)?
+            .0;
+        const SIMDS: usize = 4;
+        d.dispatch_hybrid(
+            name,
+            &[
+                w.binding(),
+                x.binding(),
+                sorted.binding(),
+                offsets.binding(),
+            ],
+            &[y.binding()],
+            &args,
+            [rows_e.div_ceil(SIMDS * 2), experts, 1],
+            [32, SIMDS, 1],
+            0,
+        )
+        .map(Some)
     }
 
     /// Expert GEMM over expert-sorted rows delimited by `offsets`.
@@ -3709,6 +3802,12 @@ fn exact_math() -> bool {
 
 /// Query tokens from which attention uses the TensorOps flash kernel.
 const MPP_ATTENTION_MIN_TOKENS: usize = 16;
+/// Threadgroup bytes of the staged prefill attention kernels
+/// (`h_flash_attn_mpp_staged*`, `_q8*`): 64 rows by 64 keys (32 for the `_rel`
+/// kernels) of F32 scores and F16 probabilities, and three rows of
+/// statistics. The K/V staging tile (keys x 128 dims of F16) aliases the scores.
+pub(crate) const STAGED_FLASH_SHARED: usize = 64 * 64 * 4 + 64 * 64 * 2 + 3 * 64 * 4;
+pub(crate) const STAGED_FLASH_REL_SHARED: usize = 64 * 32 * 4 + 64 * 32 * 2 + 3 * 64 * 4;
 
 /// Most key splits for few-row attention, and (token, head) rows they may cover.
 const MAX_SPLITS: usize = 256;
@@ -5082,7 +5181,7 @@ mod tests {
                             true,
                             [m.div_ceil(64), heads, 1],
                             128,
-                            64 * 64 * 4 + 64 * 64 * 2 + 3 * 64 * 4,
+                            STAGED_FLASH_SHARED,
                             0,
                             1,
                         );
@@ -5485,7 +5584,7 @@ mod tests {
                             name,
                             [m.div_ceil(64), heads, 1],
                             128,
-                            64 * 64 * 4 + 64 * 64 * 2 + 3 * 64 * 4,
+                            STAGED_FLASH_SHARED,
                             0,
                             1,
                         );

@@ -1,0 +1,46 @@
+== dspark 1 base screen=unlocked
+Error: Config("draft GGUF: dflash.sample_from_anchor is not supported")
+== dspark 2 branch screen=unlocked
+drafter dspark (dspark-Inkling-2-Mini-Q8_0) (max 2 drafts); memory predicted 390.1 MiB, measured 389.6 MiB
+prompt 0: baseline 256 tokens, 24.3 tok/s
+prompt 0 chain: 256 tokens, 28.9 tok/s, acceptance 2.24 (114 steps), identical
+prompt 1: baseline 255 tokens, 24.2 tok/s
+prompt 1 chain: 255 tokens, 32.8 tok/s, acceptance 2.53 (101 steps), diverges at 189 (target top-2 margin 0.0055)
+prompt 2: baseline 256 tokens, 24.3 tok/s
+prompt 2 chain: 256 tokens, 23.7 tok/s, acceptance 1.83 (139 steps), diverges at 44 (target top-2 margin 0.2934)
+prompt 3: baseline 256 tokens, 24.3 tok/s
+prompt 3 chain: 256 tokens, 22.3 tok/s, acceptance 1.72 (148 steps), identical
+prompt 4: baseline 256 tokens, 24.3 tok/s
+prompt 4 chain: 256 tokens, 30.8 tok/s, acceptance 2.39 (107 steps), diverges at 25 (target top-2 margin 0.0034)
+prompt 5: baseline 256 tokens, 24.3 tok/s
+prompt 5 chain: 256 tokens, 29.2 tok/s, acceptance 2.22 (115 steps), diverges at 233 (target top-2 margin 0.0251)
+prompt 6: baseline 256 tokens, 24.3 tok/s
+prompt 6 chain: 256 tokens, 25.8 tok/s, acceptance 2.02 (127 steps), identical
+prompt 7: baseline 106 tokens, 24.4 tok/s
+prompt 7 chain: 106 tokens, 28.3 tok/s, acceptance 2.23 (48 steps), identical
+
+baseline: 24.30 tok/s
+chain: 27.22 tok/s, acceptance length 2.108, 2.0 drafts/step, draft 10.5 ms/step, verify 66.5 ms/step, accepted by depth 66% 45%, speedup 1.12x, greedy mismatches 4
+== dspark 3 branch screen=unlocked
+drafter dspark (dspark-Inkling-2-Mini-Q8_0) (max 2 drafts); memory predicted 390.1 MiB, measured 389.6 MiB
+prompt 0: baseline 256 tokens, 24.2 tok/s
+prompt 0 chain: 256 tokens, 28.8 tok/s, acceptance 2.24 (114 steps), identical
+prompt 1: baseline 255 tokens, 24.2 tok/s
+prompt 1 chain: 255 tokens, 32.8 tok/s, acceptance 2.53 (101 steps), diverges at 189 (target top-2 margin 0.0055)
+prompt 2: baseline 256 tokens, 24.3 tok/s
+prompt 2 chain: 256 tokens, 23.6 tok/s, acceptance 1.83 (139 steps), diverges at 44 (target top-2 margin 0.2934)
+prompt 3: baseline 256 tokens, 24.2 tok/s
+prompt 3 chain: 256 tokens, 22.2 tok/s, acceptance 1.72 (148 steps), identical
+prompt 4: baseline 256 tokens, 24.2 tok/s
+prompt 4 chain: 256 tokens, 30.6 tok/s, acceptance 2.39 (107 steps), diverges at 25 (target top-2 margin 0.0034)
+prompt 5: baseline 256 tokens, 24.2 tok/s
+prompt 5 chain: 256 tokens, 29.1 tok/s, acceptance 2.22 (115 steps), diverges at 233 (target top-2 margin 0.0251)
+prompt 6: baseline 256 tokens, 24.2 tok/s
+prompt 6 chain: 256 tokens, 25.7 tok/s, acceptance 2.02 (127 steps), identical
+prompt 7: baseline 106 tokens, 24.3 tok/s
+prompt 7 chain: 106 tokens, 28.2 tok/s, acceptance 2.23 (48 steps), identical
+
+baseline: 24.22 tok/s
+chain: 27.15 tok/s, acceptance length 2.108, 2.0 drafts/step, draft 10.6 ms/step, verify 66.6 ms/step, accepted by depth 66% 45%, speedup 1.12x, greedy mismatches 4
+== dspark 4 base screen=unlocked
+Error: Config("draft GGUF: dflash.sample_from_anchor is not supported")

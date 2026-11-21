@@ -1,0 +1,5 @@
+# hybrid_spec <gguf> --drafter dspark-Inkling-2-Mini-Q8_0.gguf --baseline --tokens 64 --only 2
+== FERRUM_HYBRID_EXACT=0
+prompt 2 chain: 64 tokens, 23.8 tok/s, acceptance 1.91 (33 steps), diverges at 44 (target top-2 margin 0.2934)
+== FERRUM_HYBRID_EXACT=1
+prompt 2 chain: 64 tokens, 24.4 tok/s, acceptance 1.97 (32 steps), identical

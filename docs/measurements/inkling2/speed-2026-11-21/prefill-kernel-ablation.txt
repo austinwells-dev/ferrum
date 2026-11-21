@@ -1,0 +1,5 @@
+h_flash_attn_mpp_staged_d128_rel           109.64 ms  max|diff| vs first 0.00e0  vs F64 1.21e-6 (outputs up to 0.01)
+h_exp_abl2                                  66.82 ms  max|diff| vs first 1.14e2  vs F64 9.56e1 (outputs up to 0.01)
+h_exp_abl12                                 66.62 ms  max|diff| vs first 6.16e-3  vs F64 5.17e-3 (outputs up to 0.01)
+h_exp_abl14                                 43.30 ms  max|diff| vs first 0.00e0  vs F64 0.00e0 (outputs up to 0.01)
+h_flash_attn_group3_d128_rel               121.93 ms  max|diff| vs first 1.85e-7  vs F64 1.21e-6 (outputs up to 0.01)

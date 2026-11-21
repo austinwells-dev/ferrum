@@ -1,0 +1,12 @@
+drafter dspark (dspark-Inkling-2-Mini-Q8_0)
+drafter dspark (dspark-Inkling-2-Mini-Q8_0)
+extend        prompt  115 tokens, reused   76: identical (32 tokens, 11 verify steps, acceptance 2.82)
+rewind        prompt   38 tokens, reused   36: identical (32 tokens, 16 verify steps, acceptance 2.00)
+retry         prompt   37 tokens, reused   36: identical (32 tokens, 13 verify steps, acceptance 2.46)
+replace       prompt   35 tokens, reused    0: identical (32 tokens, 16 verify steps, acceptance 2.00)
+extend again  prompt  115 tokens, reused    0: identical (32 tokens, 11 verify steps, acceptance 2.82)
+pin           prompt  115 tokens, reused    0: identical (32 tokens, 11 verify steps, acceptance 2.82)
+long turn     prompt  993 tokens, reused  114: identical (32 tokens, 14 verify steps, acceptance 2.21)
+later turn    prompt 1033 tokens, reused  992: identical (32 tokens, 14 verify steps, acceptance 2.29)
+pinned rewind prompt  119 tokens, reused  106: identical (32 tokens, 11 verify steps, acceptance 2.91)
+PASS

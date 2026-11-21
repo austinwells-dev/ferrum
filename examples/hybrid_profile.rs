@@ -1,5 +1,8 @@
-//! GPU time per kernel of one decode step.
-//! usage: hybrid_profile MODEL [--context 512] [--steps 4]
+//! GPU time per kernel of one decode step, or of one prefill chunk.
+//! usage: hybrid_profile MODEL [--context 512] [--steps 4] [--rows 1]
+//!
+//! `--rows N` forwards N tokens per step (a prefill chunk at depth `context`)
+//! instead of one.
 //!
 //! Each dispatch runs as its own command buffer (batch limit 1), so its GPU
 //! timestamps time it alone; that serializes the step, so the total is a
@@ -19,13 +22,14 @@ fn main() -> Result<()> {
     };
     let context: usize = get("--context", "512").parse().expect("context");
     let steps: usize = get("--steps", "4").parse().expect("steps");
+    let n: usize = get("--rows", "1").parse().expect("rows");
     let d = MetalDevice::new()?;
-    let loaded = hybrid::load(&d, &args[1], 512, 1)?;
+    let loaded = hybrid::load(&d, &args[1], n.max(512), 1)?;
     let model = &loaded.model;
     let mut state = HybridState::new(
         &d,
         &model.config,
-        context + steps + 8,
+        context + steps * n + 8,
         model.max_forward_rows(),
     )?;
     let prompt: Vec<u32> = (0..context as u32)
@@ -35,8 +39,9 @@ fn main() -> Result<()> {
     model.forward(&d, &mut state, &[1000], Output::Argmax)?;
     d.set_batch_limit(1)?;
     d.set_profiling(true);
+    let chunk = vec![1000u32; n];
     for _ in 0..steps {
-        model.forward(&d, &mut state, &[1000], Output::Argmax)?;
+        model.forward(&d, &mut state, &chunk, Output::Argmax)?;
     }
     let profile = d.take_profile();
     d.set_profiling(false);

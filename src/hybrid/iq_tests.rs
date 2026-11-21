@@ -1788,6 +1788,23 @@ fn gsq_formats_project_experts_like_the_cpu_dequant() {
             .collect();
         let name = kind.format.name();
         assert_close(&yt.to_f32(), &want, &format!("{name} routes"));
+        // Grouped by expert (verify widths): routes 1 | 2, 3 | 0, 4.
+        let (sorted_r, offsets_r): ([u32; 5], [u32; 4]) = ([1, 2, 3, 0, 4], [0, 1, 3, 5]);
+        let yg = Tensor::zeros(&d, [routes * rows], DType::F32).unwrap();
+        let grouped = HybridModel::project_mvb_id(
+            &d,
+            &w,
+            &xt,
+            &u32s(&sorted_r),
+            &u32s(&offsets_r),
+            routes,
+            1,
+            &yg,
+        )
+        .unwrap();
+        if grouped.is_some() {
+            assert_close(&yg.to_f32(), &want, &format!("{name} grouped routes"));
+        }
 
         // Rows 0..2 use expert 0, 2..2 none of expert 1, 2..7 expert 2.
         let offsets: [u32; 4] = [0, 2, 2, 7];

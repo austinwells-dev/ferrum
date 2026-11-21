@@ -1,0 +1,168 @@
+== ink 1 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 517.09 ± 7.61 |
+| Inkling-2-Mini | pp2048 | 499.00 ± 0.25 |
+| Inkling-2-Mini | tg128 | 24.06 ± 0.04 |
+decode step: wall 41.78 ms; 1550 dispatches in 4 command buffers; encode 0.63 ms; wait 40.72 ms; GPU 41.19 ms
+== ink 2 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 554.95 ± 19.03 |
+| Inkling-2-Mini | pp2048 | 530.71 ± 1.58 |
+| Inkling-2-Mini | tg128 | 24.26 ± 0.03 |
+decode step: wall 41.15 ms; 1550 dispatches in 4 command buffers; encode 0.61 ms; wait 40.11 ms; GPU 40.65 ms
+== ink 3 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 561.86 ± 14.39 |
+| Inkling-2-Mini | pp2048 | 534.51 ± 0.65 |
+| Inkling-2-Mini | tg128 | 24.25 ± 0.04 |
+decode step: wall 41.70 ms; 1550 dispatches in 4 command buffers; encode 0.62 ms; wait 40.64 ms; GPU 41.19 ms
+== ink 4 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 519.44 ± 6.66 |
+| Inkling-2-Mini | pp2048 | 505.71 ± 2.50 |
+| Inkling-2-Mini | tg128 | 24.02 ± 0.01 |
+decode step: wall 41.80 ms; 1550 dispatches in 4 command buffers; encode 0.63 ms; wait 40.75 ms; GPU 41.21 ms
+== ink 5 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 541.13 ± 1.61 |
+| Inkling-2-Mini | pp2048 | 506.16 ± 2.76 |
+| Inkling-2-Mini | tg128 | 24.04 ± 0.03 |
+decode step: wall 41.62 ms; 1550 dispatches in 4 command buffers; encode 0.65 ms; wait 40.54 ms; GPU 41.11 ms
+== ink 6 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 578.74 ± 1.78 |
+| Inkling-2-Mini | pp2048 | 538.56 ± 2.84 |
+| Inkling-2-Mini | tg128 | 24.23 ± 0.08 |
+decode step: wall 41.13 ms; 1550 dispatches in 4 command buffers; encode 0.62 ms; wait 40.07 ms; GPU 40.56 ms
+== ink 7 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 580.11 ± 1.75 |
+| Inkling-2-Mini | pp2048 | 540.85 ± 2.73 |
+| Inkling-2-Mini | tg128 | 24.34 ± 0.09 |
+decode step: wall 40.95 ms; 1550 dispatches in 4 command buffers; encode 0.62 ms; wait 39.89 ms; GPU 40.37 ms
+== ink 8 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 | 543.59 ± 0.70 |
+| Inkling-2-Mini | pp2048 | 511.37 ± 2.13 |
+| Inkling-2-Mini | tg128 | 24.18 ± 0.05 |
+decode step: wall 41.52 ms; 1550 dispatches in 4 command buffers; encode 0.71 ms; wait 40.35 ms; GPU 40.89 ms
+== qwen36 1 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 963.80 ± 1.35 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 927.09 ± 3.10 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 54.65 ± 0.03 |
+decode step: wall 18.30 ms; 864 dispatches in 2 command buffers; encode 0.32 ms; wait 17.75 ms; GPU 18.02 ms
+== qwen36 2 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 955.43 ± 3.08 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 915.79 ± 3.53 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 53.86 ± 0.59 |
+decode step: wall 18.43 ms; 864 dispatches in 2 command buffers; encode 0.34 ms; wait 17.84 ms; GPU 18.09 ms
+== qwen36 3 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 953.09 ± 2.83 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 913.96 ± 3.11 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 54.40 ± 0.06 |
+decode step: wall 18.41 ms; 864 dispatches in 2 command buffers; encode 0.32 ms; wait 17.86 ms; GPU 18.14 ms
+== qwen36 4 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 956.75 ± 2.19 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 922.02 ± 3.77 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 54.51 ± 0.03 |
+decode step: wall 18.38 ms; 864 dispatches in 2 command buffers; encode 0.32 ms; wait 17.84 ms; GPU 18.11 ms
+== qwen36 5 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 957.84 ± 3.17 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 922.73 ± 3.14 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 54.14 ± 0.65 |
+decode step: wall 18.41 ms; 864 dispatches in 2 command buffers; encode 0.32 ms; wait 17.87 ms; GPU 18.14 ms
+== qwen36 6 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 955.08 ± 3.33 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 917.00 ± 2.28 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 54.45 ± 0.02 |
+decode step: wall 18.30 ms; 864 dispatches in 2 command buffers; encode 0.32 ms; wait 17.75 ms; GPU 18.04 ms
+== qwen36 7 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 957.76 ± 3.03 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 918.43 ± 2.51 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 54.52 ± 0.05 |
+decode step: wall 18.41 ms; 864 dispatches in 2 command buffers; encode 0.32 ms; wait 17.88 ms; GPU 18.16 ms
+== qwen36 8 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp512 | 960.53 ± 2.76 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | pp2048 | 925.39 ± 1.89 |
+| Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive | tg128 | 54.43 ± 0.18 |
+decode step: wall 18.43 ms; 864 dispatches in 2 command buffers; encode 0.32 ms; wait 17.88 ms; GPU 18.11 ms
+== spark 1 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1199.50 ± 2.80 |
+| Dense F32 | pp2048 | 1123.09 ± 1.21 |
+| Dense F32 | tg128 | 39.60 ± 0.04 |
+decode step: wall 25.49 ms; 544 dispatches in 2 command buffers; encode 0.21 ms; wait 25.14 ms; GPU 25.19 ms
+== spark 2 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1207.93 ± 5.14 |
+| Dense F32 | pp2048 | 1112.82 ± 3.65 |
+| Dense F32 | tg128 | 39.72 ± 0.02 |
+decode step: wall 25.45 ms; 544 dispatches in 2 command buffers; encode 0.20 ms; wait 25.11 ms; GPU 25.15 ms
+== spark 3 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1207.61 ± 3.46 |
+| Dense F32 | pp2048 | 1116.89 ± 3.15 |
+| Dense F32 | tg128 | 39.62 ± 0.15 |
+decode step: wall 25.58 ms; 544 dispatches in 2 command buffers; encode 0.20 ms; wait 25.23 ms; GPU 25.23 ms
+== spark 4 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1223.44 ± 4.30 |
+| Dense F32 | pp2048 | 1144.18 ± 3.43 |
+| Dense F32 | tg128 | 39.68 ± 0.04 |
+decode step: wall 25.54 ms; 544 dispatches in 2 command buffers; encode 0.20 ms; wait 25.19 ms; GPU 25.21 ms
+== spark 5 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1223.99 ± 3.34 |
+| Dense F32 | pp2048 | 1146.21 ± 2.46 |
+| Dense F32 | tg128 | 39.70 ± 0.03 |
+decode step: wall 25.47 ms; 544 dispatches in 2 command buffers; encode 0.20 ms; wait 25.12 ms; GPU 25.16 ms
+== spark 6 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1206.92 ± 2.11 |
+| Dense F32 | pp2048 | 1121.08 ± 3.37 |
+| Dense F32 | tg128 | 39.71 ± 0.02 |
+decode step: wall 25.55 ms; 544 dispatches in 2 command buffers; encode 0.20 ms; wait 25.20 ms; GPU 25.24 ms
+== spark 7 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1211.12 ± 2.15 |
+| Dense F32 | pp2048 | 1122.76 ± 1.86 |
+| Dense F32 | tg128 | 39.72 ± 0.02 |
+decode step: wall 25.50 ms; 544 dispatches in 2 command buffers; encode 0.20 ms; wait 25.15 ms; GPU 25.20 ms
+== spark 8 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Dense F32 | pp512 | 1222.40 ± 4.51 |
+| Dense F32 | pp2048 | 1148.91 ± 3.23 |
+| Dense F32 | tg128 | 39.71 ± 0.03 |
+decode step: wall 25.51 ms; 544 dispatches in 2 command buffers; encode 0.21 ms; wait 25.14 ms; GPU 25.19 ms

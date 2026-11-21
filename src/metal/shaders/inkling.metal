@@ -249,6 +249,48 @@ kernel void h_ink_ctrl_out(constant InkCtrlArgs & p [[buffer(6)]],
     y[i] = x[i] - tanh(f) * x[i] + tanh(g) * m[i];
 }
 
+// h_ink_ctrl_out over a tile of 16 tokens x 32 columns per threadgroup: z rows
+// and the tile's gain and forget rows are staged in threadgroup memory, so each
+// is read once per tile rather than once per element. Same per-element
+// arithmetic, in the same order. Rank at most 64, a multiple of 4.
+// grid (ceil(hidden / 32), ceil(tokens / 16)); threads 256.
+kernel void h_ink_ctrl_out_tiled(constant InkCtrlArgs & p [[buffer(6)]],
+                                 device const float * x [[buffer(0)]], device const float * m [[buffer(1)]],
+                                 device const float * z [[buffer(2)]], device const float * gain [[buffer(3)]],
+                                 device const float * forget [[buffer(4)]], device float * y [[buffer(5)]],
+                                 uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr uint T = 16, C = 32, RMAX = 64;
+    threadgroup float4 zs[T * RMAX / 4];
+    threadgroup float4 gs[C * RMAX / 4];
+    threadgroup float4 fs[C * RMAX / 4];
+    const uint r4 = p.rank / 4;
+    const uint c0 = tg.x * C, t0 = tg.y * T;
+    for (uint i = tid; i < T * r4; i += 256) {
+        const uint t = t0 + i / r4;
+        zs[i] = t < p.tokens ? ((device const float4 *)(z + (ulong)t * p.rank))[i % r4] : 0.f;
+    }
+    // Stored [k][column], so the lanes of a SIMD group (one column each)
+    // read consecutive words.
+    for (uint i = tid; i < C * r4; i += 256) {
+        const uint cc = i / r4, k = i % r4, c = c0 + cc;
+        gs[k * C + cc] = c < p.hidden ? ((device const float4 *)(gain + (ulong)c * p.rank))[k] : 0.f;
+        fs[k * C + cc] = c < p.hidden ? ((device const float4 *)(forget + (ulong)c * p.rank))[k] : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint c = tid % C;
+    for (uint tt = tid / C; tt < T; tt += 256 / C) {
+        const uint t = t0 + tt, col = c0 + c;
+        if (t >= p.tokens || col >= p.hidden) continue;
+        float g = 0.f, f = 0.f;
+        for (uint k = 0; k < r4; k++) {
+            g += dot(gs[k * C + c], zs[tt * r4 + k]);
+            f += dot(fs[k * C + c], zs[tt * r4 + k]);
+        }
+        const ulong i = (ulong)t * p.hidden + col;
+        y[i] = x[i] - tanh(f) * x[i] + tanh(g) * m[i];
+    }
+}
+
 // ---------------------------------------------------------------- experts
 
 struct InkRouteArgs { uint experts; uint used; uint tokens; float scale; };

@@ -127,3 +127,56 @@ At depth 65,536 llama.cpp's Metal backend fails with `kIOGPUCommandBufferCallbac
 | 16 | 75.6 / 75.3 | 46.9 / 47.6 | 131.3 / 125.1 |
 
 Qwen3.6 and Spark are unchanged within their spread. Inkling, whose F32 controller and router matrices take the GEMV, pays about 3 ms at 2 and 4 rows and gains 5–6 ms at 8 and 16.
+
+## Speed work, 21 November (later)
+
+Kernels added after `89c9de7`: a grouped expert GEMV for verify widths (`h_mvb_id_*`: each expert multiplies every row routed to it in one pass over its weights), `_g4` decode attention (a KV head's 3 query heads in one threadgroup, reading its K/V once), a tiled controller output (`h_ink_ctrl_out_tiled`), and 32-key blocks in the `_rel` staged prefill kernel. The DSpark drafter loads too. Base: a build of `89c9de7`; branch: this tree. Same machine, `caffeinate -dims`, preflight, screen unlocked at every check (each log line says so). Logs in [speed-2026-11-21/](speed-2026-11-21/).
+
+**Correctness.**
+
+- Greedy, 128 tokens of `The history of the printing press begins`: identical text and memory lines on Inkling, Qwen3.6 and Spark (`greedy-*.txt`).
+- KLD, 8 chunks against the Metal base: Qwen3.6 and Spark identical to every printed digit (their code is unchanged: the 32-key blocks are compiled only into the `_rel` kernels). Inkling:
+
+| | Mean KLD | Median | p99 | Max | Same top-1 | PPL |
+|---|---|---|---|---|---|---|
+| base ([log](speed-2026-11-21/kld-ink-base.txt)) | 0.002019 | 0.000468 | 0.017313 | 0.192215 | 98.28% | 5.1209 |
+| branch ([log](speed-2026-11-21/kld-ink-branch.txt)) | 0.002167 | 0.000503 | 0.019787 | 0.095512 | 98.19% | 5.1281 |
+
+  The change is the prefill kernel's 32-key blocks, which round the online softmax at different points. Against an F64 reference the kernel's error is the same for both block sizes (1.21e-6, [prefill-kernel-blocks.txt](speed-2026-11-21/prefill-kernel-blocks.txt)), and Inkling's KLD has moved within 0.0020–0.0022 with every change of attention path (the rows table above). With 8-row forwards (verify kernels), which the change doesn't touch, KLD is identical to base ([rows 8 base](speed-2026-11-21/kld-ink-rows8-base.txt), [branch](speed-2026-11-21/kld-ink-rows8-branch.txt)). With single rows, 0.002083 against 0.002194 ([rows 1 base](speed-2026-11-21/kld-ink-rows1-base.txt), [branch](speed-2026-11-21/kld-ink-rows1-branch.txt)): the `_g4` decode kernel.
+- `hybrid_spec_check`: Inkling passes, verify KL 3.23e-6 ([log](speed-2026-11-21/spec-check-ink.txt), and with `--reject` [log](speed-2026-11-21/spec-check-ink-reject.txt)); Qwen3.6 passes ([log](speed-2026-11-21/spec-check-qwen36.txt)).
+- `hybrid_session_check`: PASS on Inkling with no drafter, with lookup and with DSpark, and on Qwen3.6 (`session-*.txt`).
+
+**Speed**, `hybrid_bench <gguf> --pp 512,2048 --tg 128`, A-B-B-A, two rounds, best of four per side ([bench-abba.txt](speed-2026-11-21/bench-abba.txt)):
+
+| tok/s | base | branch |
+|---|---|---|
+| Inkling pp512 | 543.59 | 580.11 |
+| Inkling pp2048 | 511.37 | 540.85 |
+| Inkling tg128 | 24.18 | 24.34 |
+
+The Qwen3.6 and Spark rows in that log were taken while the 32-key blocks applied to every model, and cost them 1–2% of prefill (also a KLD change); that is why the blocks are now Inkling's only. They now take the base's kernels (Spark is dense, and Qwen3.6's IQ4_XS experts have no grouped GEMV), and their KLD and greedy output match it.
+
+At depth, `hybrid_bench <gguf> --pp 512 --tg 16 --reps 1 --pp-depth 16384,65536 --depth 16384,65536`, A-B-B-A ([depth-abba.txt](speed-2026-11-21/depth-abba.txt)):
+
+| tok/s | base round 1 / 2 | branch round 1 / 2 |
+|---|---|---|
+| pp512 @ d16384 | 418.24 / 419.04 | 456.89 / 455.08 |
+| pp512 @ d65536 | 277.98 / 278.51 | 330.28 / 325.67 |
+| tg @ d16384 | 19.98 / 20.03 | 21.69 / 21.67 |
+| tg @ d65536 | 14.55 / 14.57 | 17.01 / 16.99 |
+
+**Prefill attention at 64K.** `FERRUM_REL_DEPTH=65536 cargo test --release rel_prefill_speed -- --ignored` times one global layer's attention (512 rows, 24 heads, 65,536 keys) and checks it against an F64 reference. The staged kernel took 109.6 ms. Ablations of experimental copies ([prefill-kernel-ablation.txt](speed-2026-11-21/prefill-kernel-ablation.txt): `abl2` without the softmax, `abl12` without K/V loads, `abl14` without both) took 66.8, 66.6 and 43.3 ms: neither part dominates, and the kernel is limited by how many threadgroups its 24.8 KiB of threadgroup memory lets a core hold. 32-key blocks halve that and took 86.9–91.9 ms; 16-key blocks 102–105 ms ([prefill-kernel-blocks.txt](speed-2026-11-21/prefill-kernel-blocks.txt)). Two other attempts were slower and were dropped: a kernel sharing each K/V tile among a KV head's 3 query heads (`group3`, 121.9 ms) and rotating the softmax columns per thread ([prefill-kernel-rotated.txt](speed-2026-11-21/prefill-kernel-rotated.txt)).
+
+**DSpark**, `hybrid_spec <gguf> --drafter dspark-Inkling-2-Mini-Q8_0.gguf --baseline --tokens 256`, two runs ([dspark.txt](speed-2026-11-21/dspark.txt); the base build refuses the drafter): baseline 24.30 / 24.22 tok/s, chain 27.22 / 27.15 (1.12×). Acceptance length 2.108 at 2 drafts per step; drafting 10.5 ms and a 3-row verify 66.5 ms per step. Four of the eight prompts diverge from greedy, three at top-2 margins of 0.0034–0.0251 and one at 0.2934. That prompt is identical with `FERRUM_HYBRID_EXACT=1` ([log](speed-2026-11-21/dspark-prompt2-exact.txt)), so it is the verify tiles' F16 rounding compounding over 48 visits, not a verification error. Two drafts per step is the drafter's default because more do not pay ([dspark-drafts.txt](speed-2026-11-21/dspark-drafts.txt), `--drafts N`, one run each, before the final kernels): 1, 2, 3, 4 and 7 drafts gave 27.29, 27.33, 25.96, 22.46 and 19.59 tok/s, the verify growing from 54.9 to 122.8 ms per step.
+
+Against llama.cpp after these changes, `hybrid_bench <gguf> --pp 512,2048 --tg 128 --reps 2 --pp-depth 16384,65536 --depth 16384,65536` interleaved with `llama-bench -p 512,2048 -n 128 -r 3` and `-p 512 -n 32 -d 16384 -r 1`, two rounds ([vs-llama-abab.txt](speed-2026-11-21/vs-llama-abab.txt)):
+
+| tok/s | Ferrum round 1 / 2 | llama.cpp round 1 / 2 |
+|---|---|---|
+| pp512 | 579.61 / 579.46 | 258.79 / 258.92 |
+| pp2048 | 550.79 / 550.73 | 221.97 / 221.94 |
+| tg128 | 24.54 / 24.35 | 23.09 / 23.11 |
+| pp512 @ d16384 | 426.29 / 457.25 | 126.87 / 126.82 |
+| tg @ d16384 (llama.cpp tg32) | 21.61 / 21.49 | 19.65 / 19.61 |
+| pp512 @ d65536 | 328.95 / 325.70 | not run (out of memory, [Long context](#long-context)) |
+| tg @ d65536 | 16.97 / 16.90 | not run |

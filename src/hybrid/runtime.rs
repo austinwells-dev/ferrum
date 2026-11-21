@@ -220,7 +220,11 @@ impl SpecOptions {
                 (DraftSource::Lookup, _) => LOOKUP_DRAFTS,
                 // Qwen3.8 streams its experts: DFlash2 there is 1.40x at 2,
                 // 1.31x at 3 and 1.08x at 7 (docs/measurements/qwen4exp).
-                (_, Variant::Moe | Variant::Flint | Variant::Qwen4Exp) => trained.min(2),
+                // Inkling's DSpark: 1.16x at 2, 1.10x at 3, 0.83x at 7
+                // (docs/measurements/inkling2).
+                (_, Variant::Moe | Variant::Flint | Variant::Qwen4Exp | Variant::Inkling) => {
+                    trained.min(2)
+                }
                 _ => trained,
             })
     }
@@ -1153,6 +1157,9 @@ impl Runtime {
             &request.sampling,
             &request.stop,
             starts_in_reasoning && !request.raw_reasoning,
+            // A reply may open reasoning of its own, as Inkling 2 does after
+            // a tool result; a constrained reply never does.
+            !request.raw_reasoning && request.grammar.is_none(),
             if starts_in_reasoning {
                 request.reasoning_budget
             } else {
@@ -1248,6 +1255,7 @@ impl Runtime {
             sampling,
             stop,
             false,
+            false,
             None,
             false,
             None,
@@ -1268,6 +1276,7 @@ impl Runtime {
         sampling: &SamplingParams,
         stop: &[String],
         split_reasoning: bool,
+        opens_reasoning: bool,
         reasoning_budget: Option<usize>,
         tools: bool,
         grammar: Option<Arc<Grammar>>,
@@ -1303,7 +1312,7 @@ impl Runtime {
             bias,
             forced,
             stream: TextStream::default(),
-            splitter: Splitter::new(split_reasoning, stop, tools),
+            splitter: Splitter::new(split_reasoning, stop, tools).opening(opens_reasoning),
             failure: None,
             reasoning_tokens: 0,
             budget: reasoning_budget,
@@ -2038,10 +2047,13 @@ fn inkling_call(name: &str, body: &str) -> String {
 
 /// Routes streamed text: reasoning until `</think>`, then content, holding
 /// back anything that may start `<tool_call>` (tool calls are reported once
-/// complete) or a stop string.
+/// complete) or a stop string. With `opens`, a `<think>` in the content
+/// starts reasoning again.
 struct Splitter {
     text: String,
     in_reasoning: bool,
+    started_in_reasoning: bool,
+    opens: bool,
     /// Byte offset in `text` up to which deltas were emitted.
     emitted: usize,
     content_start: usize,
@@ -2057,6 +2069,8 @@ impl Splitter {
         Self {
             text: String::new(),
             in_reasoning,
+            started_in_reasoning: in_reasoning,
+            opens: false,
             emitted: 0,
             content_start: 0,
             tool_started: false,
@@ -2065,6 +2079,11 @@ impl Splitter {
             stop_at: None,
             tools,
         }
+    }
+
+    fn opening(mut self, opens: bool) -> Self {
+        self.opens = opens;
+        self
     }
 
     fn push(&mut self, piece: &str) -> Vec<Delta> {
@@ -2076,90 +2095,125 @@ impl Splitter {
         self.drain(true)
     }
 
+    /// The content before the stop string: the text after the reasoning the
+    /// reply started in, without any reasoning it opened later.
     fn visible_content(&self) -> String {
         let end = self.stop_at.unwrap_or(self.text.len());
-        self.text[self.content_start.min(end)..end]
-            .trim()
-            .to_owned()
+        let mut rest = &self.text[..end];
+        if self.started_in_reasoning {
+            rest = rest.split_once("</think>").map_or("", |(_, r)| r);
+        }
+        let mut out = String::new();
+        while let Some((before, after)) = rest.split_once("<think>").filter(|_| self.opens) {
+            out.push_str(before);
+            rest = after.split_once("</think>").map_or("", |(_, r)| r);
+        }
+        out.push_str(rest);
+        out.trim().to_owned()
     }
 
     fn drain(&mut self, last: bool) -> Vec<Delta> {
         let mut out = Vec::new();
-        if self.in_reasoning {
-            if let Some(end) = self.text[self.emitted..]
-                .find("</think>")
-                .map(|i| i + self.emitted)
-            {
-                if end > self.emitted {
-                    out.push(Delta::Reasoning(self.text[self.emitted..end].to_owned()));
-                }
-                self.in_reasoning = false;
-                self.emitted = end + "</think>".len();
-                self.content_start = self.emitted;
-            } else {
-                let safe = if last {
-                    self.text.len()
+        loop {
+            if self.in_reasoning {
+                if let Some(end) = self.text[self.emitted..]
+                    .find("</think>")
+                    .map(|i| i + self.emitted)
+                {
+                    if end > self.emitted {
+                        out.push(Delta::Reasoning(self.text[self.emitted..end].to_owned()));
+                    }
+                    self.in_reasoning = false;
+                    self.emitted = end + "</think>".len();
+                    self.content_start = self.emitted;
                 } else {
-                    hold_back(&self.text, self.emitted, &["</think>"])
-                };
-                if safe > self.emitted {
-                    out.push(Delta::Reasoning(self.text[self.emitted..safe].to_owned()));
-                    self.emitted = safe;
+                    let safe = if last {
+                        self.text.len()
+                    } else {
+                        hold_back(&self.text, self.emitted, &["</think>"])
+                    };
+                    if safe > self.emitted {
+                        out.push(Delta::Reasoning(self.text[self.emitted..safe].to_owned()));
+                        self.emitted = safe;
+                    }
+                    return out;
                 }
+            }
+            if self.tool_started || self.stopped {
                 return out;
             }
-        }
-        if self.tool_started || self.stopped {
-            return out;
-        }
-        let pending = &self.text[self.emitted..];
-        let stop_hit = self
-            .stop
-            .iter()
-            .filter_map(|s| pending.find(s.as_str()))
-            .min();
-        let tool_hit = if self.tools {
-            pending.find("<tool_call>")
-        } else {
-            None
-        };
-        let mut end = if last {
-            self.text.len()
-        } else {
-            let mut markers: Vec<&str> = if self.tools {
-                vec!["<tool_call>"]
+            let pending = &self.text[self.emitted..];
+            let stop_hit = self
+                .stop
+                .iter()
+                .filter_map(|s| pending.find(s.as_str()))
+                .min();
+            let tool_hit = if self.tools {
+                pending.find("<tool_call>")
             } else {
-                Vec::new()
+                None
             };
-            markers.extend(self.stop.iter().map(String::as_str));
-            hold_back(&self.text, self.emitted, &markers)
-        };
-        if let Some(t) = tool_hit {
-            end = end.max(self.emitted).min(self.emitted + t);
-            self.tool_started = true;
-        }
-        if let Some(s) = stop_hit
-            && tool_hit.is_none_or(|t| s < t)
-        {
-            end = self.emitted + s;
-            self.stopped = true;
-            self.stop_at = Some(end);
-            self.tool_started = false;
-        }
-        // Leading whitespace right after </think> is template formatting.
-        let mut begin = self.emitted;
-        if begin == self.content_start {
-            let trimmed = self.text[begin..end.max(begin)].trim_start();
-            if trimmed.is_empty() && !last && !self.stopped && !self.tool_started {
+            let think_hit = if self.opens {
+                pending
+                    .find("<think>")
+                    .filter(|&t| stop_hit.is_none_or(|s| t < s) && tool_hit.is_none_or(|c| t < c))
+            } else {
+                None
+            };
+            let mut end = if last {
+                self.text.len()
+            } else {
+                let mut markers: Vec<&str> = if self.tools {
+                    vec!["<tool_call>"]
+                } else {
+                    Vec::new()
+                };
+                if self.opens {
+                    markers.push("<think>");
+                }
+                markers.extend(self.stop.iter().map(String::as_str));
+                hold_back(&self.text, self.emitted, &markers)
+            };
+            if let Some(t) = think_hit {
+                end = self.emitted + t;
+            } else {
+                if let Some(t) = tool_hit {
+                    end = end.max(self.emitted).min(self.emitted + t);
+                    self.tool_started = true;
+                }
+                if let Some(s) = stop_hit
+                    && tool_hit.is_none_or(|t| s < t)
+                {
+                    end = self.emitted + s;
+                    self.stopped = true;
+                    self.stop_at = Some(end);
+                    self.tool_started = false;
+                }
+            }
+            // Leading whitespace right after </think> is template formatting.
+            let mut begin = self.emitted;
+            if begin == self.content_start {
+                let trimmed = self.text[begin..end.max(begin)].trim_start();
+                if trimmed.is_empty()
+                    && think_hit.is_none()
+                    && !last
+                    && !self.stopped
+                    && !self.tool_started
+                {
+                    return out;
+                }
+                begin = end.max(begin) - trimmed.len();
+            }
+            if end > begin {
+                out.push(Delta::Content(self.text[begin..end].to_owned()));
+            }
+            self.emitted = end.max(self.emitted);
+            if think_hit.is_none() {
                 return out;
             }
-            begin = end.max(begin) - trimmed.len();
+            self.emitted += "<think>".len();
+            self.in_reasoning = true;
         }
-        if end > begin {
-            out.push(Delta::Content(self.text[begin..end].to_owned()));
-        }
-        self.emitted = end.max(self.emitted);
-        out
     }
 }
 
@@ -2421,6 +2475,35 @@ mod tests {
             );
         }
         assert_eq!(tokenizer.decode(&ids).unwrap(), "a\u{e9} ba\u{e9}");
+    }
+
+    /// After a tool result Inkling 2's prompt opens no message, so the reply
+    /// opens its own thinking: it streams as reasoning, as does a second
+    /// thought between messages, and the stop-truncated content skips both.
+    #[test]
+    fn a_reply_may_open_reasoning_itself() {
+        let reply = "<|message_model|><|content_thinking|>Syntax is fine.<|end_message|><|message_model|><|content_text|>Done.<|end_message|><|message_model|><|content_thinking|>Check.<|end_message|><|message_model|><|content_text|>All good.";
+        for step in [1, 3, 7, 1000] {
+            let mut text = InklingText::after("<|end_message|>");
+            let mut s = Splitter::new(false, &[], true).opening(true);
+            let mut deltas = Vec::new();
+            let chars: Vec<char> = reply.chars().collect();
+            for piece in chars.chunks(step) {
+                deltas.extend(s.push(&text.push(&piece.iter().collect::<String>())));
+            }
+            deltas.extend(s.push(&text.finish()));
+            deltas.extend(s.finish());
+            let (r, c) = join(&deltas);
+            assert_eq!(r, "Syntax is fine.Check.", "step {step}");
+            assert_eq!(c, "Done.All good.", "step {step}");
+        }
+        // Without `opening`, the tags are content (a completion, or a
+        // constrained reply).
+        let (deltas, _) = run(&["<think>x</think>y"], false, &[]);
+        assert_eq!(join(&deltas).1, "<think>x</think>y");
+        let mut s = Splitter::new(false, &["STOP".into()], true).opening(true);
+        s.push("a<think>b</think> c STOP d");
+        assert_eq!(s.visible_content(), "a c");
     }
 
     #[test]

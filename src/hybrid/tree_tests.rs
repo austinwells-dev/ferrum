@@ -520,7 +520,7 @@ fn run(
                 &q,
                 &[&out],
                 [m.div_ceil(64), heads, 1],
-                64 * 64 * 4 + 64 * 64 * 2 + 3 * 64 * 4,
+                crate::hybrid::engine::STAGED_FLASH_SHARED,
             );
         }
     }

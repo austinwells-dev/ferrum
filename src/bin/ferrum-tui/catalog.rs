@@ -192,6 +192,7 @@ pub fn gguf_drafter(path: &Path) -> Option<Drafter> {
     Some(Drafter {
         kind: match config.as_ref().map(|c| c.kind) {
             Some(DraftKind::DFlash2 { .. }) => "dflash2",
+            Some(DraftKind::InklingSpark { .. }) => "dspark",
             _ => "dflash",
         },
         label: path
@@ -353,8 +354,8 @@ pub fn drafter_problem(d: &Drafter, m: &Model) -> Option<String> {
         return Some(p.clone());
     }
     let (c, t) = (d.config.as_ref()?, m.hybrid.as_ref()?);
-    if t.inkling.is_some() {
-        return Some("Inkling 2 speculates with prompt lookup only".into());
+    if t.inkling.is_some() && !d.is_gguf() {
+        return Some("Inkling 2 takes only its GGUF DSpark drafter".into());
     }
     if d.is_gguf() {
         // The loader's own checks; memoised, as lists redraw every frame.

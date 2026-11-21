@@ -2462,6 +2462,82 @@ MV_ID_KERNEL(h_mv_id_iq4_nl, mv_iq4_nl, 4, 2)
 MV_ID_KERNEL(h_mv_id_q3_k, mv_q3_k, 4, 2)
 MV_ID_KERNEL(h_mv_id_nvfp4, mv_nvfp4, 4, 2)
 
+// Small-batch expert GEMV (speculative verify widths): threadgroup column y
+// is expert y, which multiplies every route routed to it (sorted[offsets[y]..
+// offsets[y+1]], from h_moe_map) in one pass over its weights, R routes at a
+// time; experts nobody picked return at once. Route r reads activation row
+// r / x_div and writes output row r, the per-route GEMV's layout. Rows that
+// share an expert read its weights once instead of once each.
+// grid (ceil(expert_rows / (NSG*NR)), experts); threads (32, NSG).
+template<typename block_q, short nl, void (*deq)(device const block_q *, short, thread float4x4 &), short NR, short R>
+void mvb_id_impl(constant MoeMvArgs & a, device const char * w, device const float * x,
+                 device const uint * sorted, device const uint * offsets, device float * y,
+                 uint3 tgpig, ushort tiisg, ushort sgitg, ushort nsg) {
+    const uint e = tgpig.y;
+    const uint begin = offsets[e], end = offsets[e + 1];
+    if (begin == end) return;
+    const int n = int(a.expert_rows);
+    const int first_row = (tgpig.x * nsg + sgitg) * NR;
+    const int nrows = min(int(NR), n - first_row);
+    if (nrows <= 0) return;
+    device const char * we = w + (ulong)e * a.expert_rows * a.p.row_bytes;
+    device const block_q * wr[NR];
+    FOR_UNROLL (short row = 0; row < NR; ++row) {
+        wr[row] = (device const block_q *)(we + (ulong)(first_row + min(int(row), nrows - 1)) * a.p.row_bytes);
+    }
+    const int chunks = a.p.k / 16;
+    for (uint c0 = begin; c0 < end; c0 += R) {
+        const int rrows = min(int(R), int(end - c0));
+        device const float * xr[R];
+        uint route[R];
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            route[r] = sorted[c0 + min(int(r), rrows - 1)];
+            xr[r] = x + (ulong)(route[r] / a.x_div) * a.p.x_stride;
+        }
+        float sums[NR][R];
+        FOR_UNROLL (short row = 0; row < NR; ++row) {
+            FOR_UNROLL (short r = 0; r < R; ++r) sums[row][r] = 0.f;
+        }
+        for (int ch = tiisg; ch < chunks; ch += 32) {
+            float4x4 wv[NR];
+            FOR_UNROLL (short row = 0; row < NR; ++row) deq(wr[row] + ch / nl, ch % nl, wv[row]);
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                if (r < rrows) {
+                    device const float4 * xv = (device const float4 *)(xr[r] + ch * 16);
+                    const float4 x0 = xv[0], x1 = xv[1], x2 = xv[2], x3 = xv[3];
+                    FOR_UNROLL (short row = 0; row < NR; ++row) {
+                        sums[row][r] += dot(wv[row][0], x0) + dot(wv[row][1], x1) +
+                                        dot(wv[row][2], x2) + dot(wv[row][3], x3);
+                    }
+                }
+            }
+        }
+        FOR_UNROLL (short row = 0; row < NR; ++row) {
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                const float v = simd_sum(sums[row][r]);
+                if (tiisg == 0 && row < nrows && r < rrows) {
+                    y[(ulong)route[r] * a.p.y_stride + first_row + row] = v;
+                }
+            }
+        }
+    }
+}
+
+#define MVB_ID_KERNEL(NAME, BLOCK, NL, DEQ) \
+kernel void NAME(constant MoeMvArgs & a [[buffer(5)]], device const char * w [[buffer(0)]], \
+                 device const float * x [[buffer(1)]], device const uint * sorted [[buffer(2)]], \
+                 device const uint * offsets [[buffer(3)]], device float * y [[buffer(4)]], \
+                 uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], \
+                 ushort sgitg [[simdgroup_index_in_threadgroup]], ushort3 ntg [[threads_per_threadgroup]]) { \
+    mvb_id_impl<BLOCK, NL, DEQ<float4x4>, 2, 4>(a, w, x, sorted, offsets, y, tgpig, tiisg, sgitg, ntg.y); \
+}
+MVB_ID_KERNEL(h_mvb_id_q8_0, block_q8_0, 2, dequantize_q8_0)
+MVB_ID_KERNEL(h_mvb_id_q2_0, block_q2_0, 4, dequantize_q2_0)
+MVB_ID_KERNEL(h_mvb_id_q5_0, block_q5_0, 2, dequantize_q5_0)
+MVB_ID_KERNEL(h_mvb_id_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl)
+MVB_ID_KERNEL(h_mvb_id_q3_k, block_q3_K, 16, dequantize_q3_K)
+MVB_ID_KERNEL(h_mvb_id_nvfp4, block_nvfp4, 4, dequantize_nvfp4)
+
 // Expert GEMM over expert-sorted rows: z = expert; rows offsets[z]..offsets[z+1]
 // of x (gathered) and y. grid (ceil(max_rows/128), ceil(expert_rows/64), experts).
 struct MoeMmArgs { ProjArgs p; uint expert_rows; };
@@ -2968,14 +3044,18 @@ inline void stage_kv_half(threadgroup half * Hs, device const half * cache, devi
 // halves of D; O is one 64x128 cooperative tensor per half). The staging buffer
 // aliases the score tile, which is only live between the K and V phases. Keys
 // start at the first one the tile's lowest-positioned row sees (sliding windows).
-// grid (ceil(tokens/64), heads); threads 128; 64*64*4 + 64*64*2 + 3*64*4 bytes.
-template <bool Q8, int D, bool TREE, bool REL = false>
+// Keys go in blocks of BC: 64, or 32 for the `_rel` kernels, whose smaller
+// tiles let twice as many threadgroups share a core. On Inkling 2's global
+// layers at 64K keys that measured 1.23x faster than 64 (16 was slower again);
+// on Qwen3.6 and Spark prefill it cost 1-2%.
+// grid (ceil(tokens/64), heads); threads 128; 64*BC*4 + 64*BC*2 + 3*64*4 bytes.
+template <bool Q8, int D, bool TREE, bool REL = false, int BC = REL ? 32 : 64>
 void flash_attn_mpp_staged_impl(constant FaArgs & p, device half * q, device half * kc,
                                 device half * vc, device const float * qg, device const float * sinks,
                                 device const uint * tree, device float * out, threadgroup char * shared, threadgroup uint & rescale,
                                 uint2 tgpig, ushort tid, device const float * rel = nullptr,
                                 device const float * table = nullptr, uint extent = 0) {
-    constexpr int W = D < 128 ? D : 128, NH = D / W, BR = 64, BC = 64;
+    constexpr int W = D < 128 ? D : 128, NH = D / W, BR = 64, CPT = BC / 2;
     threadgroup float * Ss = (threadgroup float *)shared;                 // [BR][BC]
     threadgroup half  * Hs = (threadgroup half *)shared;                  // [BC][W], aliases Ss
     threadgroup half  * Ps = (threadgroup half *)(Ss + BR * BC);          // [BR][BC]
@@ -3022,7 +3102,7 @@ void flash_attn_mpp_staged_impl(constant FaArgs & p, device half * q, device hal
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int my_row = tid / 2;
-    const int c0 = (tid % 2) * 32;
+    const int c0 = (tid % 2) * CPT;
     // Threads past the last row only feed masked scores; give them a valid row.
     const uint my_t = min(uint(t0 + my_row), p.tokens - 1);
     const KeyMask mask = key_mask<TREE>(tree, p.position, p.window, my_t);
@@ -3041,9 +3121,9 @@ void flash_attn_mpp_staged_impl(constant FaArgs & p, device half * q, device hal
         }
         cS.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s[32];
+        float s[CPT];
         float mx = -INFINITY;
-        for (int c = 0; c < 32; c++) {
+        for (int c = 0; c < CPT; c++) {
             const uint key = j0 + uint(c0 + c);
             const bool ok = my_row < rows && key < total_keys && key_visible<TREE>(mask, key);
             s[c] = ok ? Ss[my_row * BC + c0 + c] : -INFINITY;
@@ -3055,7 +3135,7 @@ void flash_attn_mpp_staged_impl(constant FaArgs & p, device half * q, device hal
         const float m_new = max(m_old, mx);
         const float cr = m_new == -INFINITY ? 1.f : exp(m_old - m_new);
         float sum = 0.f;
-        for (int c = 0; c < 32; c++) {
+        for (int c = 0; c < CPT; c++) {
             const float e = m_new == -INFINITY ? 0.f : exp(s[c] - m_new);
             sum += e;
             Ps[my_row * BC + c0 + c] = half(e);
@@ -3534,13 +3614,13 @@ inline void kv_load_n(device const half * cache, ulong e, thread float4 & a, thr
 // blocks of this split's range and merge before writing a partial (or, with one
 // split, the output). With one split the sink logit seeds SIMD group 0.
 // grid (kv_heads, splits); threads 128; 8*D*2 + 4*8*2*4 + 2*8*D*4 bytes.
-template <bool Q8, int D, bool REL = false>
+template <bool Q8, int D, bool REL = false, int G = 8>
 void attn_decode_impl(constant FaArgs & p, device const half * q, device const half * kc,
                       device const half * vc, device const float * qg, device const float * sinks,
                       device float * out, device float * po, device float * pml, threadgroup char * shared,
                       uint2 tgpig, ushort sg, ushort lane, device const float * rel = nullptr,
                       device const float * table = nullptr, uint extent = 0) {
-    constexpr int G = 8, NSG = 4, VPL = D / 32;
+    constexpr int NSG = 4, VPL = D / 32;
     device const half * ks = kv_scales(kc, p.kv_rows, p.cache_stride);
     device const half * vs = kv_scales(vc, p.kv_rows, p.cache_stride);
     threadgroup half * Qs = (threadgroup half *)shared;                     // [G][D]
@@ -3576,7 +3656,36 @@ void attn_decode_impl(constant FaArgs & p, device const half * q, device const h
         const bool ok = key < end && (p.window == 0 || key + p.window > p.position);
         float s[G];
         for (int g = 0; g < G; g++) s[g] = 0.f;
-        if (ok && !Q8) {
+        if (!Q8 && G <= 4) {
+            // Eight lanes share a key row, so each load reads 32 contiguous
+            // bytes of it: lane = 8 * kq + c covers dims 16c..16c+15 of key
+            // j0 + 4 * it + kq; the eight partial dots then meet in lane
+            // j0 + 4 * it + kq's score.
+            const uint c = lane % 8, kq = lane / 8;
+            for (uint it = 0; it < 8; it++) {
+                const uint k2 = j0 + 4 * it + kq;
+                const bool ok2 = k2 < end && (p.window == 0 || k2 + p.window > p.position);
+                float part[G];
+                for (int g = 0; g < G; g++) part[g] = 0.f;
+                if (ok2) {
+                    device const half4 * kr =
+                        (device const half4 *)(kc + (ulong)kv_row(k2, p.ring) * p.cache_stride + head + c * 16);
+                    const float4 k0 = float4(kr[0]), k1 = float4(kr[1]), k2v = float4(kr[2]), k3 = float4(kr[3]);
+                    for (int g = 0; g < G; g++) {
+                        threadgroup const half4 * qr = (threadgroup const half4 *)(Qs + g * D + c * 16);
+                        part[g] = dot(float4(qr[0]), k0) + dot(float4(qr[1]), k1) +
+                                  dot(float4(qr[2]), k2v) + dot(float4(qr[3]), k3);
+                    }
+                }
+                for (int g = 0; g < G; g++) {
+                    part[g] += simd_shuffle_xor(part[g], ushort(1));
+                    part[g] += simd_shuffle_xor(part[g], ushort(2));
+                    part[g] += simd_shuffle_xor(part[g], ushort(4));
+                    const float v = simd_shuffle(part[g], ushort((lane % 4) * 8));
+                    if (lane / 4 == it) s[g] = v;
+                }
+            }
+        } else if (ok && !Q8) {
             device const half4 * kr = (device const half4 *)(kc + (ulong)kv_row(key, p.ring) * p.cache_stride + head);
             for (int d4 = 0; d4 < D / 4; d4++) {
                 const float4 kv = float4(kr[d4]);
@@ -3700,7 +3809,7 @@ ATTN_DECODE(h_attn_decode_d128, false, 128)
 ATTN_DECODE(h_attn_decode_q8_d128, true, 128)
 // Relative-position bias (see FaRelArgs) after the sinks; one row, so the
 // per-row sinks are the per-head ones.
-#define ATTN_DECODE_REL(name, q8, D)                                                            \
+#define ATTN_DECODE_REL(name, q8, D, G)                                                         \
 kernel void name(constant FaRelArgs & p [[buffer(10)]],                                        \
                  device const half * q [[buffer(0)]], device const half * kc [[buffer(1)]],    \
                  device const half * vc [[buffer(2)]], device const float * qg [[buffer(3)]],  \
@@ -3711,11 +3820,14 @@ kernel void name(constant FaRelArgs & p [[buffer(10)]],                         
                  uint2 tgpig [[threadgroup_position_in_grid]],                                 \
                  ushort sg [[simdgroup_index_in_threadgroup]],                                 \
                  ushort lane [[thread_index_in_simdgroup]]) {                                  \
-    attn_decode_impl<q8, D, true>(p.fa, q, kc, vc, qg, sinks, out, po, pml, shared, tgpig, sg, \
+    attn_decode_impl<q8, D, true, G>(p.fa, q, kc, vc, qg, sinks, out, po, pml, shared, tgpig, sg, \
                                   lane, rel, table, p.extent);                                 \
 }
-ATTN_DECODE_REL(h_attn_decode_d128_rel, false, 128)
-ATTN_DECODE_REL(h_attn_decode_q8_d128_rel, true, 128)
+ATTN_DECODE_REL(h_attn_decode_d128_rel, false, 128, 8)
+ATTN_DECODE_REL(h_attn_decode_q8_d128_rel, true, 128, 8)
+// At most four query heads per KV head (Inkling 2 has three): half the rows.
+ATTN_DECODE_REL(h_attn_decode_d128_rel_g4, false, 128, 4)
+ATTN_DECODE_REL(h_attn_decode_q8_d128_rel_g4, true, 128, 4)
 
 // ---------------------------------------------------------------- sampling support
 
@@ -3917,6 +4029,7 @@ struct DraftAttnArgs {
     uint position;     // position of row 0; context keys must precede it
     uint ring;         // context slots
     uint window;       // a query at q sees context positions t with q - t < window
+    uint uniform;      // nonzero: every row takes row 0's window (Inkling DSpark)
 };
 
 // Block attention of the draft: every query row sees the valid context slots
@@ -3934,7 +4047,7 @@ kernel void d_attention(constant DraftAttnArgs & p [[buffer(7)]],
     const uint h = group.x, r = group.y;
     const uint kvh = h / (p.heads / p.kv_heads);
     const uint per = p.head_dim / 32;           // dims per lane (4 or 8)
-    const uint qpos = p.position + r;
+    const uint qpos = p.position + (p.uniform ? 0 : r);
     const uint stride = p.kv_heads * p.head_dim;
     float qv[8], acc[8];
     for (uint i = 0; i < per; i++) {
@@ -3983,6 +4096,44 @@ kernel void d_attention(constant DraftAttnArgs & p [[buffer(7)]],
         for (uint s = 0; s < 4; s++) v += tacc[s][dim] * w[s];
         out[((ulong)r * p.heads + h) * p.head_dim + dim] = v / L;
     }
+}
+
+struct SparkFuseArgs { uint hidden; uint sources; float eps; };
+
+// Inkling DSpark context: y[row] = rmsnorm(sum_j w[j] * x[row][j]) * gamma,
+// x holding `sources` feature blocks of `hidden` per row. grid rows; threads 256.
+kernel void d_spark_fuse(constant SparkFuseArgs & a [[buffer(4)]], device const float * x [[buffer(0)]],
+                         device const float * w [[buffer(1)]], device const float * gamma [[buffer(2)]],
+                         device float * y [[buffer(3)]],
+                         uint row [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    device const float * xr = x + (ulong)row * a.sources * a.hidden;
+    device float * yr = y + (ulong)row * a.hidden;
+    float ss = 0.f;
+    for (uint i = tid; i < a.hidden; i += 256) {
+        float v = 0.f;
+        for (uint j = 0; j < a.sources; j++) v += w[j] * xr[j * a.hidden + i];
+        yr[i] = v;
+        ss += v * v;
+    }
+    ss = block_sum(ss, scratch, tid, 256);
+    const float scale = rsqrt(ss / float(a.hidden) + a.eps);
+    for (uint i = tid; i < a.hidden; i += 256) yr[i] = yr[i] * scale * gamma[i];
+}
+
+struct SparkRnnArgs { uint rank; };
+
+// Inkling DSpark recurrent head: j = joint + bias holds (gate, candidate,
+// latent) pre-activations; state = c + sigmoid(g) * (state - c) with
+// c = tanh(candidate); latent = tanh(latent). One thread per rank lane.
+kernel void d_spark_rnn(constant SparkRnnArgs & a [[buffer(4)]], device const float * joint [[buffer(0)]],
+                        device const float * bias [[buffer(1)]], device float * state [[buffer(2)]],
+                        device float * latent [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.rank) return;
+    const float g = 1.f / (1.f + exp(-(joint[i] + bias[i])));
+    const float c = precise::tanh(joint[a.rank + i] + bias[a.rank + i]);
+    state[i] = c + g * (state[i] - c);
+    latent[i] = precise::tanh(joint[2 * a.rank + i] + bias[2 * a.rank + i]);
 }
 
 struct DynConvArgs { uint rows; uint hidden; uint taps; uint group; uint side; };

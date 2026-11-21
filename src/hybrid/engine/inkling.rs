@@ -183,9 +183,17 @@ impl HybridModel {
         m: usize,
         pos: usize,
         tapes: Option<&[Tensor]>,
+        features: Option<(&[usize], &Tensor)>,
     ) -> Result<()> {
         let c = &self.config;
         let ink = c.inkling.as_ref().expect("inkling geometry");
+        // Drafter features: the stream a visit leaves (llama.cpp's input to
+        // the next visit), and for the last visit the output-normed final
+        // state (llama.cpp's `t_layer_inp[n_layer]`), which Inkling's DSpark
+        // reads in place of the last visit's own stream.
+        let column = |v: usize| {
+            features.and_then(|(aux, f)| aux.iter().position(|&l| l == v).map(|col| (col, f)))
+        };
         let w = self.weights.inkling.as_ref().expect("inkling weights");
         let is = s.ink.as_ref().expect("inkling scratch");
         let h = c.hidden;
@@ -354,6 +362,11 @@ impl HybridModel {
             )?;
             self.ink_acc(d, &tmp, &cur)?;
             self.dump(d, "l_out", v, &cur)?;
+            if v + 1 < c.layers
+                && let Some((col, f)) = column(v)
+            {
+                self.capture(d, &cur, f, col, m)?;
+            }
         }
         let mut sources: Vec<Tensor> = (0..depth).map(block).collect::<Result<_>>()?;
         sources.push(cur.clone());
@@ -364,7 +377,11 @@ impl HybridModel {
             &self.weights.output_norm,
             xn,
             m,
-        )
+        )?;
+        if let Some((col, f)) = column(c.layers - 1) {
+            self.capture(d, xn, f, col, m)?;
+        }
+        Ok(())
     }
 
     /// `out[j]` = query `j`'s softmax-weighted mix of the RMS-normed `sources`.
@@ -432,15 +449,29 @@ impl HybridModel {
             0,
         )?;
         Self::project(d, &ctrl.down, &z_in, m, &z)?;
+        let inputs = [
+            x.binding(),
+            msg.binding(),
+            z.binding(),
+            ctrl.gain.binding(),
+            ctrl.forget.binding(),
+        ];
+        // Several rows share each gain and forget row: the tiled kernel
+        // stages them.
+        if m > 1 && rank <= 64 && rank.is_multiple_of(4) {
+            return d.dispatch_hybrid(
+                "h_ink_ctrl_out_tiled",
+                &inputs,
+                &[out.binding()],
+                &args,
+                [h.div_ceil(32), m.div_ceil(16), 1],
+                [256, 1, 1],
+                0,
+            );
+        }
         d.dispatch_hybrid(
             "h_ink_ctrl_out",
-            &[
-                x.binding(),
-                msg.binding(),
-                z.binding(),
-                ctrl.gain.binding(),
-                ctrl.forget.binding(),
-            ],
+            &inputs,
             &[out.binding()],
             &args,
             [(m * h).div_ceil(256), 1, 1],
@@ -742,13 +773,34 @@ impl HybridModel {
         };
         let identity = routes <= MV_ID_MAX_ROUTES || exact_math();
         let position = ms.position.view(0, [routes])?;
+        let offsets = ms.offsets.view(0, [experts + 1])?;
+        let sorted = ms.sorted.view(0, [routes])?;
+        // Verify widths: rows that picked the same expert read it once.
+        let grouped = identity && m > 1 && !exact_math();
+        if grouped {
+            d.dispatch_hybrid(
+                "h_moe_map",
+                &[ids.binding()],
+                &[offsets.binding(), sorted.binding(), position.binding()],
+                &Params::default().u(experts)?.u(routes)?.0,
+                [1, 1, 1],
+                [experts.min(1024), 1, 1],
+                0,
+            )?;
+        }
+        let project = |w: &Matrix, x: &Tensor, x_div: usize, y: &Tensor| -> Result<()> {
+            if grouped
+                && Self::project_mvb_id(d, w, x, &sorted, &offsets, routes, x_div, y)?.is_some()
+            {
+                return Ok(());
+            }
+            Self::project_id(d, w, x, &ids, routes, x_div, y)
+        };
         if identity {
-            Self::project_id(d, &layer.gate_up, xn, &ids, routes, used, &gu)?;
+            project(&layer.gate_up, xn, used, &gu)?;
             situ(None)?;
-            Self::project_id(d, &layer.down, &act, &ids, routes, 1, &down)?;
+            project(&layer.down, &act, 1, &down)?;
         } else {
-            let offsets = ms.offsets.view(0, [experts + 1])?;
-            let sorted = ms.sorted.view(0, [routes])?;
             let xg = rows(&ms.xg, 0, routes, h)?;
             d.dispatch_hybrid(
                 "h_moe_map",

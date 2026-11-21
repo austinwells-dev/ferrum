@@ -1,0 +1,4 @@
+95 verify steps, 1.00 tokens/step, 95 corrupted blocks
+speculative output == greedy reference (96 tokens)
+verify rows vs single-row decode over 9 positions: max |dlogit| 0.0333, max KL 5.33e-6
+replay after commit(5) vs plain forward: max |dlogit| 0.0000 (scale 29.1), argmax 149884 vs 149884

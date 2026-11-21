@@ -1,0 +1,1 @@
+h_flash_attn_mpp_staged_d128_rel           120.15 ms  max|diff| vs first 0.00e0  vs F64 1.21e-6 (outputs up to 0.01)

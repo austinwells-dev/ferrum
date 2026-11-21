@@ -127,7 +127,7 @@ fn depth_mix_matches_the_cpu() {
 #[test]
 fn loop_controllers_match_the_cpu() {
     let d = MetalDevice::new().unwrap();
-    let (h, m, rank, eps) = (520, 4, 32, 1e-6);
+    let (h, m, rank, eps) = (520, 20, 32, 1e-6);
     let x: Vec<f32> = random(m * h, 1).iter().map(|v| v * 3.).collect();
     let msg = random(m * h, 2);
     let z = random(m * rank, 3);
@@ -185,6 +185,25 @@ fn loop_controllers_match_the_cpu() {
         })
         .collect();
     assert_close(&y.to_f32(), &want, 1e-5, "controller output");
+    // The tiled kernel does the same arithmetic in the same order.
+    let tiled = Tensor::zeros(&d, [m * h], DType::F32).unwrap();
+    d.dispatch_hybrid(
+        "h_ink_ctrl_out_tiled",
+        &[
+            xt.binding(),
+            mt.binding(),
+            zt.binding(),
+            gt.binding(),
+            ft.binding(),
+        ],
+        &[tiled.binding()],
+        &args,
+        [h.div_ceil(32), m.div_ceil(16), 1],
+        [256, 1, 1],
+        0,
+    )
+    .unwrap();
+    assert_eq!(tiled.to_f32(), y.to_f32(), "tiled controller output");
 }
 
 /// Two chunks through one state equal one chunk through all rows, with and
@@ -533,7 +552,8 @@ struct RelCase {
     ring: bool,
 }
 
-const HEADS: usize = 8;
+// Three query heads per KV head, as Inkling 2 has.
+const HEADS: usize = 6;
 const KV_HEADS: usize = 2;
 const DIM: usize = 128;
 const R: usize = 16;
@@ -602,6 +622,8 @@ fn cpu_rel_attention(
 enum RelKernel {
     Staged,
     Decode(usize),
+    /// The decode kernel's variant for at most four query heads per KV head.
+    DecodeG4(usize),
     Verify(usize),
 }
 
@@ -699,7 +721,7 @@ fn run_rel(d: &MetalDevice, c: RelCase, kernel: RelKernel, seed: u64) -> (Vec<f3
     let span = keys - first_key;
     let (kps, splits) = match kernel {
         RelKernel::Staged => (0, 1),
-        RelKernel::Decode(wanted) => {
+        RelKernel::Decode(wanted) | RelKernel::DecodeG4(wanted) => {
             let kps = span.div_ceil(wanted).next_multiple_of(32);
             (kps, span.div_ceil(kps))
         }
@@ -735,16 +757,18 @@ fn run_rel(d: &MetalDevice, c: RelCase, kernel: RelKernel, seed: u64) -> (Vec<f3
                 &args,
                 [c.m.div_ceil(64), HEADS, 1],
                 [128, 1, 1],
-                64 * 64 * 4 + 64 * 64 * 2 + 3 * 64 * 4,
+                crate::hybrid::engine::STAGED_FLASH_REL_SHARED,
             )
             .unwrap();
         }
-        RelKernel::Decode(_) => {
+        RelKernel::Decode(_) | RelKernel::DecodeG4(_) => {
+            let g4 = matches!(kernel, RelKernel::DecodeG4(_));
             d.dispatch_hybrid(
-                if q8 {
-                    "h_attn_decode_q8_d128_rel"
-                } else {
-                    "h_attn_decode_d128_rel"
+                match (q8, g4) {
+                    (true, false) => "h_attn_decode_q8_d128_rel",
+                    (false, false) => "h_attn_decode_d128_rel",
+                    (true, true) => "h_attn_decode_q8_d128_rel_g4",
+                    (false, true) => "h_attn_decode_d128_rel_g4",
                 },
                 &[[q.binding(), kc.binding(), vc.binding()].as_slice(), &tail].concat(),
                 &[out.binding(), partial.binding(), ml.binding()],
@@ -818,11 +842,14 @@ fn relative_bias_attention_matches_the_cpu() {
                 let kernels = [
                     (1, RelKernel::Decode(1)),
                     (1, RelKernel::Decode(5)),
+                    (1, RelKernel::DecodeG4(1)),
+                    (1, RelKernel::DecodeG4(5)),
                     (8, RelKernel::Verify(1)),
                     (8, RelKernel::Verify(3)),
                     (5, RelKernel::Verify(2)),
                     (16, RelKernel::Staged),
                     (77, RelKernel::Staged),
+                    (130, RelKernel::Staged),
                 ];
                 for (m, kernel) in kernels {
                     let c = RelCase {
@@ -848,5 +875,196 @@ fn relative_bias_attention_matches_the_cpu() {
                 }
             }
         }
+    }
+}
+
+/// Times the prefill attention kernels on Inkling's global-layer shape: 512
+/// query rows after `FERRUM_REL_DEPTH` (default 65536) cached keys, 24 query
+/// heads over 8 KV heads, F16 cache, bias extent 1024.
+/// `FERRUM_REL_KERNELS` lists `name:rows_per_tile:threads:shared_bytes:packed`.
+#[test]
+#[ignore = "timing: run by hand on an idle GPU"]
+fn rel_prefill_speed() {
+    let d = MetalDevice::new().unwrap();
+    let (heads, kv_heads, m, extent) = (24usize, 8usize, 512usize, 1024usize);
+    let pos: usize = std::env::var("FERRUM_REL_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(65536);
+    let group = heads / kv_heads;
+    let stride = kv_heads * DIM;
+    let keys = pos + m;
+    let rows = keys.next_multiple_of(64);
+    let small = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+        random(n, seed).iter().map(|v| v * scale).collect()
+    };
+    let q = Tensor::from_f32(
+        &d,
+        [m, heads * DIM],
+        DType::F16,
+        &small(m * heads * DIM, 1, 1. / 16.),
+    )
+    .unwrap();
+    let qk = Tensor::zeros(&d, [m, heads * DIM], DType::F16).unwrap();
+    let kc =
+        Tensor::from_f32(&d, [rows, stride], DType::F16, &small(rows * stride, 2, 1.)).unwrap();
+    let vc =
+        Tensor::from_f32(&d, [rows, stride], DType::F16, &small(rows * stride, 3, 1.)).unwrap();
+    let qg = tensor(&d, &small(m * 2 * heads * DIM, 4, 1.));
+    let sinks = tensor(&d, &small(m * heads, 5, 1.));
+    let rel = tensor(&d, &small(m * heads * R, 6, 1.));
+    let table = tensor(&d, &small(extent * R, 7, 0.5));
+    let args = params(
+        &[
+            m, heads, kv_heads, group, pos, stride, 0, 1, rows, DIM, 0, 0, 1, 1, 0, extent,
+        ],
+        &[],
+    );
+    let spec = std::env::var("FERRUM_REL_KERNELS")
+        .unwrap_or_else(|_| "h_flash_attn_mpp_staged_d128_rel:64:128:13056:0".into());
+    // F64 reference for three query tokens of every head.
+    let (qh, kh, vh) = (
+        small(m * heads * DIM, 1, 1. / 16.),
+        small(rows * stride, 2, 1.),
+        small(rows * stride, 3, 1.),
+    );
+    let (qgv, sv, rv, tv) = (
+        small(m * 2 * heads * DIM, 4, 1.),
+        small(m * heads, 5, 1.),
+        small(m * heads * R, 6, 1.),
+        small(extent * R, 7, 0.5),
+    );
+    let checked = [0usize, m / 2 - 1, m - 1];
+    let want: Vec<Vec<f64>> = checked
+        .iter()
+        .flat_map(|&t| (0..heads).map(move |h| (t, h)))
+        .map(|(t, h)| {
+            let qpos = pos + t;
+            let kvh = h / group;
+            let qr: Vec<f64> = qh[(t * heads + h) * DIM..][..DIM]
+                .iter()
+                .map(|&x| f64::from(f16(x)))
+                .collect();
+            let rr = &rv[(t * heads + h) * R..][..R];
+            let score = |key: usize| -> f64 {
+                let kr = &kh[key * stride + kvh * DIM..][..DIM];
+                let mut s: f64 = qr.iter().zip(kr).map(|(a, &b)| a * f64::from(f16(b))).sum();
+                let dist = qpos - key;
+                if dist < extent {
+                    s += rr
+                        .iter()
+                        .zip(&tv[dist * R..][..R])
+                        .map(|(a, b)| f64::from(a * b))
+                        .sum::<f64>();
+                }
+                s
+            };
+            let scores: Vec<f64> = (0..=qpos).map(score).collect();
+            let sink = f64::from(sv[t * heads + h]);
+            let max = scores.iter().copied().fold(sink, f64::max);
+            let mut total = (sink - max).exp();
+            let mut acc = vec![0f64; DIM];
+            for (key, &sc) in scores.iter().enumerate() {
+                let w = (sc - max).exp();
+                total += w;
+                for (a, &b) in acc.iter_mut().zip(&vh[key * stride + kvh * DIM..][..DIM]) {
+                    *a += w * f64::from(f16(b));
+                }
+            }
+            acc.iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    a / total / (1. + (-f64::from(qgv[(t * heads + h) * 2 * DIM + DIM + i])).exp())
+                })
+                .collect()
+        })
+        .collect();
+    let scale = want.iter().flatten().fold(0f64, |a, &b| a.max(b.abs()));
+    let mut reference: Option<Vec<f32>> = None;
+    // Kernel names are looked up as `&'static str`.
+    let spec: &'static str = Box::leak(spec.into_boxed_str());
+    for k in spec.split(',') {
+        let f: Vec<&str> = k.split(':').collect();
+        let (name, br, threads, shared, packed) = (
+            f[0],
+            f[1].parse::<usize>().unwrap(),
+            f[2].parse::<usize>().unwrap(),
+            f[3].parse::<usize>().unwrap(),
+            f[4],
+        );
+        let out = Tensor::zeros(&d, [m, heads * DIM], DType::F32).unwrap();
+        let mut best = f64::MAX;
+        for rep in 0..6 {
+            let e = d.execution_with_shared_encoder(true).unwrap();
+            let t = std::time::Instant::now();
+            if packed == "1" {
+                d.dispatch_hybrid(
+                    "h_q_by_kv_head",
+                    &[q.binding()],
+                    &[qk.binding()],
+                    &args,
+                    [(m * heads * DIM).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                )
+                .unwrap();
+            }
+            let qb = if packed == "1" {
+                qk.binding()
+            } else {
+                q.binding()
+            };
+            // 0: a tile of tokens per query head; 1: (token, head) rows by
+            // KV head, as the verify kernels take them.
+            let grid = match packed {
+                "1" => [(m * group).div_ceil(br), kv_heads, 1],
+                _ => [m.div_ceil(br), heads, 1],
+            };
+            d.dispatch_hybrid(
+                name,
+                &[
+                    qb,
+                    kc.binding(),
+                    vc.binding(),
+                    qg.binding(),
+                    sinks.binding(),
+                    rel.binding(),
+                    table.binding(),
+                ],
+                &[out.binding()],
+                &args,
+                grid,
+                [threads, 1, 1],
+                shared,
+            )
+            .unwrap();
+            e.finish().unwrap();
+            if rep > 0 {
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let got = out.to_f32();
+        let mut cpu_err = 0f64;
+        for (i, (t, h)) in checked
+            .iter()
+            .flat_map(|&t| (0..heads).map(move |h| (t, h)))
+            .enumerate()
+        {
+            for (dcol, w) in want[i].iter().enumerate() {
+                cpu_err = cpu_err.max((f64::from(got[(t * heads + h) * DIM + dcol]) - w).abs());
+            }
+        }
+        let diff = reference.as_ref().map_or(0f32, |r| {
+            r.iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max)
+        });
+        if reference.is_none() {
+            reference = Some(got);
+        }
+        println!(
+            "{name:40} {best:8.2} ms  max|diff| vs first {diff:.2e}  vs F64 {cpu_err:.2e} (outputs up to {scale:.2})"
+        );
     }
 }
