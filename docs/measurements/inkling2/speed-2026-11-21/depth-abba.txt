@@ -1,0 +1,40 @@
+== depth 1 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 @ d16384 | 418.24 |
+| Inkling-2-Mini | pp512 @ d65536 | 277.98 |
+| Inkling-2-Mini | tg@16384 | 19.98 (step 50.04 ms) |
+| Inkling-2-Mini | tg@65536 | 14.55 (step 68.72 ms) |
+| Inkling-2-Mini | pp512 | 540.23 ± 0.00 |
+| Inkling-2-Mini | tg16 | 24.54 ± 0.00 |
+decode step: wall 40.86 ms; 1550 dispatches in 4 command buffers; encode 0.62 ms; wait 39.81 ms; GPU 40.31 ms
+== depth 2 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 @ d16384 | 456.89 |
+| Inkling-2-Mini | pp512 @ d65536 | 330.28 |
+| Inkling-2-Mini | tg@16384 | 21.69 (step 46.11 ms) |
+| Inkling-2-Mini | tg@65536 | 17.01 (step 58.79 ms) |
+| Inkling-2-Mini | pp512 | 580.19 ± 0.00 |
+| Inkling-2-Mini | tg16 | 24.72 ± 0.00 |
+decode step: wall 40.29 ms; 1550 dispatches in 4 command buffers; encode 0.65 ms; wait 39.24 ms; GPU 39.82 ms
+== depth 3 branch screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 @ d16384 | 455.08 |
+| Inkling-2-Mini | pp512 @ d65536 | 325.67 |
+| Inkling-2-Mini | tg@16384 | 21.67 (step 46.15 ms) |
+| Inkling-2-Mini | tg@65536 | 16.99 (step 58.87 ms) |
+| Inkling-2-Mini | pp512 | 579.76 ± 0.00 |
+| Inkling-2-Mini | tg16 | 24.74 ± 0.00 |
+decode step: wall 40.38 ms; 1550 dispatches in 4 command buffers; encode 0.62 ms; wait 39.31 ms; GPU 39.89 ms
+== depth 4 base screen=unlocked
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 @ d16384 | 419.04 |
+| Inkling-2-Mini | pp512 @ d65536 | 278.51 |
+| Inkling-2-Mini | tg@16384 | 20.03 (step 49.94 ms) |
+| Inkling-2-Mini | tg@65536 | 14.57 (step 68.63 ms) |
+| Inkling-2-Mini | pp512 | 537.55 ± 0.00 |
+| Inkling-2-Mini | tg16 | 24.54 ± 0.00 |
+decode step: wall 41.05 ms; 1550 dispatches in 4 command buffers; encode 0.63 ms; wait 39.99 ms; GPU 40.46 ms

@@ -32,6 +32,29 @@ Record: [experimental branch notes](history/experimental-branch-notes.md#qwen38-
 
 Record: [experimental branch notes](history/experimental-branch-notes.md#spark-x26-4b).
 
+## Inkling 2 Mini
+
+[`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), file `Inkling-2-Mini-UD-Q4_K_XL.gguf` (17.6 GB) with `mmproj-F16.gguf` (639 MB) for images. `general.architecture = inkling2`. Q8_0 attention, NVFP4 experts. On a 32 GB M5 the automatic context is 177,408 tokens, or 137,728 with the projector loaded (trained: 1,048,576). Measured there: 579.6 tok/s prefill at 512 tokens (550.8 at 2,048) and 24.5 tok/s decode, against 258.9, 222.0 and 23.1 for the reference build's `llama-bench`; after 65,536 tokens, 329.0 and 17.0, where the reference runs out of memory ([record](measurements/inkling2/README.md#speed-work-21-november-later)).
+
+```sh
+hf download unsloth/Inkling-2-Mini-GGUF \
+  Inkling-2-Mini-UD-Q4_K_XL.gguf mmproj-F16.gguf --local-dir ~/models/Inkling-2-Mini-GGUF
+ferrum-cli --model ~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf
+```
+
+The reference is Unsloth's llama.cpp build (`b12568-mix-8eebad4`, built from source); stock llama.cpp produces garbage on these files. Checked on this one quant:
+
+- Greedy raw continuation identical to the reference.
+- KLD against the reference's Metal backend over 8 chunks of 512: mean 0.0020, same top token 98.3%, perplexity 5.121 against 5.100. On the first two chunks, single-row decode and 8-row verify attention give 0.0022 against 0.0020 for the default 64-row forwards (`FERRUM_KLD_ROWS`). The reference's own CPU backend disagrees with its Metal backend (perplexity 5.76, KLD 0.23 from Ferrum), so it is not used.
+- Memory prediction within 2 MiB; `hybrid_session_check` passes (prefix reuse and snapshot rewinds with the convolution state).
+- Chat: reasoning splits from the answer, and one weather-tool request returned its call and then used the result. Effort is the template's level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; default 0.9). Level 0 alone does not stop the model reasoning: llama.cpp's greedy reply to the same prompt starts with the same thinking message. So with thinking off and no tools declared, Ferrum opens the reply as text and the model answers directly. With tools it adds nothing, as llama.cpp does: opened as text, the model never calls a tool. It may then reason briefly before the call.
+- Speculation: two drafters verify chains, prompt lookup (`--draft lookup`) and Unsloth's DSpark GGUF (`--draft dspark-Inkling-2-Mini-Q8_0.gguf`, 2 drafts per step). `hybrid_spec_check` passes: speculative output equals greedy for 96 tokens, and a verify's logits sit within KL 3.2e-6 of decode's. `hybrid_session_check` passes with either drafter. DSpark pays: over `hybrid_spec`'s 8 prompts of 256 tokens, 27.2 tok/s against 24.3 without (1.12×), accepting 2.11 tokens per step. Four prompts leave greedy output; three at near-ties (top-2 margins up to 0.025) and one at 0.29, which is identical with `FERRUM_HYBRID_EXACT=1`: the verify tiles' F16 rounding, compounded over 48 visits. Lookup does not pay: 23.32 tok/s against 23.19, because a 4-row verify costs about 1.9 decode steps and lookup accepts 1.93 tokens per step.
+- Images: the tower's output matches llama.cpp's `mtmd` to cosine 0.99999 on PNG input ([vision.md](vision.md#inkling-2)).
+
+Gaps: the file has no MTP block, other drafters are refused, and draft trees are refused, as for LFM3. Experts do not stream, so the whole file must fit. Long contexts are checked by needle tests at 53,384 and 105,426 tokens, not by KLD. Other quants are not validated. JPEGs decode slightly differently from llama.cpp's stb_image, and an image over the token cap is scaled down with a resampler that rounds differently from the reference's (upstream Inkling never resizes). One image is capped at 1773 tokens (llama.cpp: 4096). Audio input is not supported by the model.
+
+Record: [measurements/inkling2](measurements/inkling2/README.md).
+
 ## LFM3
 
 LiquidAI's `lfm3` language model. The three checked language files are below. Speech output is not implemented. Draft trees are refused on every one of them (`draft trees are not supported for this model`), because a tree row would need its parent's short-conv window. `--draft lookup` can verify a chain. `general.sampling.penalty_repeat` is read only for `lfm3`.

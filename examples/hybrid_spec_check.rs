@@ -1,5 +1,6 @@
 //! Speculative verify/commit check with oracle drafts.
-//! usage: hybrid_spec_check MODEL.gguf [--tokens 96] [--block 8]
+//! usage: hybrid_spec_check MODEL.gguf [--tokens 96] [--block 8] [--reject]
+//!        [--prompt-file FILE]  (FILE's text, tokenized as is, as the prompt)
 //!
 //! 1. Plain greedy decode after a fixed prompt gives the reference sequence.
 //! 2. From the same prompt, a speculative loop drafts the reference
@@ -27,13 +28,18 @@ fn main() -> Result<()> {
     };
     let n_new: usize = get("--tokens", "96").parse().expect("tokens");
     let block: usize = get("--block", "8").parse().expect("block");
+    // --reject: every draft is wrong, so each verify keeps only its anchor.
+    let reject = args.iter().any(|a| a == "--reject");
     let d = MetalDevice::new()?;
     let loaded = hybrid::load(&d, &args[1], 512, 1)?;
     let model = &loaded.model;
-    let prompt = loaded.tokenizer.encode(
-        "The following is a detailed explanation of how a hash map works in \
-         computer science, including hashing, buckets, collisions and resizing.\n\n",
-    )?;
+    let text = match args.iter().position(|a| a == "--prompt-file") {
+        Some(i) => std::fs::read_to_string(&args[i + 1])?,
+        None => "The following is a detailed explanation of how a hash map works in \
+                 computer science, including hashing, buckets, collisions and resizing.\n\n"
+            .to_owned(),
+    };
+    let prompt = loaded.tokenizer.encode(&text)?;
     let capacity = prompt.len() + n_new + block + 64;
 
     // Reference: plain greedy decode, keeping each step's top-2 margin.
@@ -54,13 +60,21 @@ fn main() -> Result<()> {
         logits = next;
     }
 
-    // Speculative run with oracle drafts.
+    // Speculative run with oracle drafts. Capturing drafter features rides
+    // along; Inkling captures visit outputs (its last visit is the normed
+    // final hidden state) rather than a separate final-hidden tape.
+    let inkling = model.config.inkling.is_some();
+    let last = model.config.layers - 1;
     model.enable_speculation(
         &d,
         &SpecGeometry {
             rows: block + 1,
-            aux_layers: vec![1, model.config.layers / 2],
-            final_hidden: true,
+            aux_layers: if inkling {
+                vec![1, model.config.layers / 2, last]
+            } else {
+                vec![1, model.config.layers / 2]
+            },
+            final_hidden: !inkling,
         },
     )?;
     let mut state = HybridState::new(&d, &model.config, capacity, model.max_forward_rows())?;
@@ -75,7 +89,12 @@ fn main() -> Result<()> {
         let at = out.len();
         let k = block.min(n_new - at);
         let mut drafts: Vec<u32> = reference[at..at + k].to_vec();
-        if steps % 3 == 1 {
+        if reject {
+            for t in &mut drafts {
+                *t = t.wrapping_add(17) % model.config.vocab as u32;
+            }
+            corruptions += 1;
+        } else if steps % 3 == 1 {
             let bad = steps % (k + 1);
             if bad < k {
                 drafts[bad] = drafts[bad].wrapping_add(17) % model.config.vocab as u32;

@@ -1,0 +1,54 @@
+# caffeinate -dims; hybrid_bench <gguf> --pp 512,2048 --tg 128 --reps 2 --pp-depth 16384,65536 --depth 16384,65536
+# llama-bench -m <gguf> -p 512,2048 -n 128 -r 3; llama-bench -m <gguf> -p 512 -n 32 -d 16384 -r 1 (Unsloth b12568-mix-8eebad4)
+# lock check: empty = screen not locked
+89c9de7
+working tree: feat/inkling2-mini with this PR's changes
+CPU preflight exempting: dasd
+CPU preflight passed: peak total 82.3% of one core; largest process 35.4% of one core.
+lock check 15:03:12: 
+=== round 1 ferrum
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 @ d16384 | 426.29 |
+| Inkling-2-Mini | pp512 @ d65536 | 328.95 |
+| Inkling-2-Mini | tg@16384 | 21.61 (step 46.27 ms) |
+| Inkling-2-Mini | tg@65536 | 16.97 (step 58.93 ms) |
+| Inkling-2-Mini | pp512 | 579.61 ± 0.68 |
+| Inkling-2-Mini | pp2048 | 550.79 ± 0.12 |
+| Inkling-2-Mini | tg128 | 24.54 ± 0.04 |
+decode step: wall 40.71 ms; 1550 dispatches in 4 command buffers; encode 0.63 ms; wait 39.64 ms; GPU 40.13 ms
+lock check 15:10:30: 
+=== round 1 llama.cpp
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |           pp512 |        258.79 ± 0.08 |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |          pp2048 |        221.97 ± 0.13 |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |           tg128 |         23.09 ± 0.01 |
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |  pp512 @ d16384 |        126.87 ± 0.00 |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |   tg32 @ d16384 |         19.65 ± 0.00 |
+lock check 15:13:25: 
+=== round 2 ferrum
+| model | test | t/s |
+|---|---|---|
+| Inkling-2-Mini | pp512 @ d16384 | 457.25 |
+| Inkling-2-Mini | pp512 @ d65536 | 325.70 |
+| Inkling-2-Mini | tg@16384 | 21.49 (step 46.52 ms) |
+| Inkling-2-Mini | tg@65536 | 16.90 (step 59.18 ms) |
+| Inkling-2-Mini | pp512 | 579.46 ± 0.58 |
+| Inkling-2-Mini | pp2048 | 550.73 ± 0.25 |
+| Inkling-2-Mini | tg128 | 24.35 ± 0.01 |
+decode step: wall 41.18 ms; 1550 dispatches in 4 command buffers; encode 0.66 ms; wait 40.08 ms; GPU 40.58 ms
+lock check 15:20:38: 
+=== round 2 llama.cpp
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |           pp512 |        258.92 ± 0.08 |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |          pp2048 |        221.94 ± 0.15 |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |           tg128 |         23.11 ± 0.04 |
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |  pp512 @ d16384 |        126.82 ± 0.00 |
+| inkling2 ?B Q8_0               |  16.41 GiB |    26.07 B | MTL,BLAS   |       4 |   tg32 @ d16384 |         19.61 ± 0.00 |
+lock check 15:23:33: 

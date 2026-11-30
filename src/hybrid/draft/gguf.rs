@@ -121,8 +121,26 @@ impl DraftConfig {
                 )));
             }
         }
+        // Inkling 2's DSpark: per-layer feature mixes and a recurrent head.
+        let inkling = file.tensor("dspark_fuse.weight").is_ok();
+        if inkling {
+            let flag = |k: &str| matches!(md.get(&key(k)), Some(MetadataValue::Bool(true)));
+            if flag("sample_from_anchor") || flag("has_confidence_head") {
+                return Err(bad(
+                    "Inkling DSpark samples from mask slots, without a confidence head",
+                ));
+            }
+            if opt_float(md, &key("final_logit_softcapping")).is_none_or(|c| c <= 0.) {
+                return Err(bad("Inkling DSpark needs final_logit_softcapping"));
+            }
+        }
         for k in UNSUPPORTED_KEYS {
-            if md.contains_key(&key(k)) {
+            let allowed = inkling
+                && matches!(
+                    *k,
+                    "sample_from_anchor" | "has_confidence_head" | "final_logit_softcapping"
+                );
+            if !allowed && md.contains_key(&key(k)) {
                 return Err(bad(&format!("{} is not supported", key(k))));
             }
         }
@@ -131,7 +149,9 @@ impl DraftConfig {
                 .strip_prefix("blk.")
                 .and_then(|r| r.split_once('.'))
                 .map_or(name.as_str(), |(_, rest)| rest);
-            if UNSUPPORTED_TENSORS.iter().any(|p| local.starts_with(p)) {
+            if UNSUPPORTED_TENSORS.iter().any(|p| local.starts_with(p))
+                && !(inkling && local.starts_with("markov_w1"))
+            {
                 return Err(bad(&format!("tensor {name} is not supported")));
             }
         }
@@ -161,6 +181,9 @@ impl DraftConfig {
             .map(|i| usize::try_from(i - 1).map_err(|_| bad("target layer 0")))
             .collect::<Result<Vec<_>>>()?;
         let kind = match opt_uint(md, &key("selector_rank")) {
+            _ if inkling => Kind::InklingSpark {
+                rank: need("dspark.markov_rank")?,
+            },
             Some(rank) if rank > 0 => Kind::DFlash2 {
                 top_k: need("selector_top_k")?,
                 rank,
@@ -171,10 +194,18 @@ impl DraftConfig {
             Kind::DFlash2 { .. } => Some((need("conv_kernel_size")?, need("conv_group_size")?)),
             _ => None,
         };
+        let pattern = bools(md, &key("attention.sliding_window_pattern"));
+        // llama.cpp widens Inkling's window by one for the anchor row.
+        let sliding = match (opt_uint(md, &key("attention.sliding_window")), &pattern) {
+            (Some(w), Some(p)) if inkling && w > 0 && p.len() == layers => Some((w + 1, p.clone())),
+            _ if inkling => return Err(bad("Inkling DSpark needs a per-layer sliding pattern")),
+            _ => None,
+        };
         let window = match (
             opt_uint(md, &key("attention.sliding_window")),
-            bools(md, &key("attention.sliding_window_pattern")),
+            pattern.filter(|_| !inkling),
         ) {
+            _ if inkling => None,
             (Some(w), None) if w > 0 => Some(w),
             (Some(w), Some(p)) if w > 0 && p.iter().all(|&s| s) => Some(w),
             (Some(w), Some(p)) if w > 0 && p.iter().any(|&s| s) => {
@@ -252,12 +283,17 @@ impl DraftConfig {
             inv_freq,
             rope_scale,
             conv,
+            sliding,
         })
     }
 }
 
 /// The GGUF name of an HF draft tensor (as `DraftModel::load` names them).
+/// Tensors only GGUFs carry (Inkling DSpark) are named `gguf:NAME`.
 pub(super) fn tensor_name(hf: &str) -> Option<String> {
+    if let Some(name) = hf.strip_prefix("gguf:") {
+        return Some(name.into());
+    }
     let global = match hf {
         "fc.weight" => Some("fc.weight"),
         "hidden_norm.weight" => Some("enc.output_norm.weight"),

@@ -316,7 +316,8 @@ pub struct ParsedOutput {
 
 /// Split generated text into reasoning (up to `</think>`), visible content and
 /// `<tool_call><function=…><parameter=…>…</parameter></function></tool_call>`
-/// blocks. `starts_in_reasoning` is true when the prompt ended inside `<think>`.
+/// blocks. `starts_in_reasoning` is true when the prompt ended inside `<think>`;
+/// every `<think>…</think>` block in the rest is reasoning too.
 /// `tools` (OpenAI tool definitions) type the parameter values by schema.
 pub fn parse_output(text: &str, starts_in_reasoning: bool, tools: &[Json]) -> ParsedOutput {
     let mut rest = text;
@@ -334,15 +335,31 @@ pub fn parse_output(text: &str, starts_in_reasoning: bool, tools: &[Json]) -> Pa
                 };
             }
         }
-    } else if let Some(stripped) = rest.trim_start().strip_prefix("<think>")
-        && let Some(end) = stripped.find("</think>")
-    {
-        reasoning = Some(stripped[..end].trim().to_owned());
-        rest = &stripped[end + "</think>".len()..];
     }
+    // Reasoning the reply opened itself (Inkling 2 does after a tool result,
+    // and may think again between messages).
+    let mut visible = String::new();
+    while let Some(start) = rest.find("<think>") {
+        visible.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        let (thought, next) = match after.find("</think>") {
+            Some(end) => (&after[..end], &after[end + "</think>".len()..]),
+            None => (after, ""),
+        };
+        let thought = thought.trim();
+        if !thought.is_empty() {
+            let r = reasoning.get_or_insert_with(String::new);
+            if !r.is_empty() {
+                r.push_str("\n\n");
+            }
+            r.push_str(thought);
+        }
+        rest = next;
+    }
+    visible.push_str(rest);
     let mut content = String::new();
     let mut tool_calls = Vec::new();
-    let mut cursor = rest;
+    let mut cursor = visible.as_str();
     while let Some(start) = cursor.find("<tool_call>") {
         content.push_str(&cursor[..start]);
         let after = &cursor[start + "<tool_call>".len()..];
@@ -366,15 +383,33 @@ pub fn parse_output(text: &str, starts_in_reasoning: bool, tools: &[Json]) -> Pa
     }
 }
 
-/// One `<tool_call>` body in either format: Qwen3.5's `<function=…>` with
-/// `<parameter=…>` blocks, or Flint's `name<arg_key>…</arg_key><arg_value>…`
-/// pairs. `None` leaves the text in the content.
+/// One `<tool_call>` body in any format: Qwen3.5's `<function=…>` with
+/// `<parameter=…>` blocks, a JSON object (`{"name": …, "arguments": {…}}`,
+/// which Inkling 2's calls are rewritten to), or Flint's
+/// `name<arg_key>…</arg_key><arg_value>…` pairs. `None` leaves the text in
+/// the content.
 fn parse_tool_call(body: &str, tools: &[Json]) -> Option<ToolCall> {
     if body.contains("<function=") {
         parse_qwen_tool_call(body, tools)
+    } else if body.trim_start().starts_with('{') {
+        parse_json_tool_call(body)
     } else {
         parse_flint_tool_call(body, tools)
     }
+}
+
+/// `{"name": NAME, "arguments": {…}}` (or `"args"`); arguments may be absent.
+fn parse_json_tool_call(body: &str) -> Option<ToolCall> {
+    let Json::Object(call) = serde_json::from_str::<Json>(body.trim()).ok()? else {
+        return None;
+    };
+    let name = call.get("name")?.as_str()?.to_owned();
+    let arguments = match call.get("arguments").or_else(|| call.get("args")) {
+        Some(Json::Object(args)) => args.clone(),
+        None | Some(Json::Null) => Map::new(),
+        Some(_) => return None,
+    };
+    Some(ToolCall { name, arguments })
 }
 
 /// The function object of tool `name` in the OpenAI tool list.
@@ -513,6 +548,21 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_the_reply_opens_is_reasoning() {
+        let parsed = parse_output(
+            "<think>first</think>\n\nDone.<think>second</think> Next.<tool_call>{\"name\":\"f\"}</tool_call>",
+            false,
+            &[],
+        );
+        assert_eq!(parsed.reasoning.as_deref(), Some("first\n\nsecond"));
+        assert_eq!(parsed.content, "Done. Next.");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let cut = parse_output("a</think>b<think>still", true, &[]);
+        assert_eq!(cut.reasoning.as_deref(), Some("a\n\nstill"));
+        assert_eq!(cut.content, "b");
+    }
+
+    #[test]
     fn parses_reasoning_content_and_typed_tool_calls() {
         let tools: Vec<Json> = vec![
             serde_json::json!({"type": "function", "function": {"name": "read",
@@ -579,6 +629,24 @@ mod tests {
         // A boolean from the schema is a JSON boolean, not the text "false".
         assert_eq!(parsed.tool_calls[1].arguments["inject"], Json::Bool(false));
         assert_eq!(parsed.tool_calls[1].arguments["seed"], Json::from(7));
+    }
+
+    #[test]
+    fn parses_json_tool_calls() {
+        let out = parse_output(
+            "<think>plan</think>Checking.<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"days\":2}}</tool_call>",
+            false,
+            &[],
+        );
+        assert_eq!(out.reasoning.as_deref(), Some("plan"));
+        assert_eq!(out.content, "Checking.");
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "get_weather");
+        assert_eq!(out.tool_calls[0].arguments["days"], 2);
+        let bare = parse_output("<tool_call>{\"name\":\"now\"}</tool_call>", false, &[]);
+        assert!(bare.tool_calls[0].arguments.is_empty());
+        let bad = parse_output("<tool_call>{\"args\":{}}</tool_call>", false, &[]);
+        assert!(bad.tool_calls.is_empty());
     }
 
     #[test]

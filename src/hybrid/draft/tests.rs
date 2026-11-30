@@ -316,7 +316,7 @@ fn write_gguf(path: &Path, matrices: Matrices, md: Vec<(&'static str, Meta)>, ex
 fn snapshot(w: &DraftWeights) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut m = |name: String, m: &Matrix| out.push((name, m.packed_bytes()));
-    m("fc".into(), &w.fc);
+    m("fc".into(), w.fc.as_ref().unwrap());
     for (i, l) in w.layers.iter().enumerate() {
         for (n, x) in [
             ("q", &l.q),
@@ -341,7 +341,7 @@ fn snapshot(w: &DraftWeights) -> Vec<(String, Vec<u8>)> {
             t.to_f32().iter().flat_map(|v| v.to_le_bytes()).collect(),
         ));
     };
-    t("hidden_norm".into(), &w.hidden_norm);
+    t("hidden_norm".into(), w.hidden_norm.as_ref().unwrap());
     t("norm".into(), &w.norm);
     for (i, l) in w.layers.iter().enumerate() {
         t(format!("{i}.in_norm"), &l.in_norm);
@@ -414,6 +414,7 @@ fn target() -> HybridConfig {
         ssm_grouped_heads: false,
         moe: None,
         qwen4exp: None,
+        inkling: None,
         trained_context: 4096,
         kv_cache: KvCache::F16,
     }
@@ -560,4 +561,111 @@ fn real_dflash_gguf_loads() {
     )
     .unwrap();
     eprintln!("{} layers, {} MiB on device", w.layers.len(), w.bytes >> 20);
+}
+
+fn noise(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 23) as f32 - 1.
+        })
+        .collect()
+}
+
+fn assert_near(got: &[f32], want: &[f32], tol: f32, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (g - w).abs() <= tol * (1. + w.abs()),
+            "{what}[{i}]: {g} vs {w}"
+        );
+    }
+}
+
+/// Inkling DSpark's context mix: `rmsnorm(sum_j w[j] x_j) * gamma` per row,
+/// against an f64 CPU reference.
+#[test]
+fn spark_fuse_matches_the_cpu() {
+    let d = MetalDevice::new().unwrap();
+    let (rows, sources, hidden, eps) = (5, 4, 2304, 1e-6f32);
+    let x = noise(rows * sources * hidden, 1);
+    let w = [0.1f32, 0.4, 0.2, 0.3];
+    let gamma = noise(hidden, 2);
+    let xt = Tensor::from_f32(&d, [x.len()], DType::F32, &x).unwrap();
+    let wt = Tensor::from_f32(&d, [sources], DType::F32, &w).unwrap();
+    let gt = Tensor::from_f32(&d, [hidden], DType::F32, &gamma).unwrap();
+    let yt = Tensor::zeros(&d, [rows * hidden], DType::F32).unwrap();
+    d.dispatch_hybrid(
+        "d_spark_fuse",
+        &[xt.binding(), wt.binding(), gt.binding()],
+        &[yt.binding()],
+        &Params::default()
+            .u(hidden)
+            .unwrap()
+            .u(sources)
+            .unwrap()
+            .f(eps)
+            .0,
+        [rows, 1, 1],
+        [256, 1, 1],
+        0,
+    )
+    .unwrap();
+    let mut want = Vec::new();
+    for r in 0..rows {
+        let mix: Vec<f64> = (0..hidden)
+            .map(|i| {
+                (0..sources)
+                    .map(|j| w[j] as f64 * x[(r * sources + j) * hidden + i] as f64)
+                    .sum()
+            })
+            .collect();
+        let ms = mix.iter().map(|v| v * v).sum::<f64>() / hidden as f64;
+        let scale = 1. / (ms + eps as f64).sqrt();
+        want.extend(
+            mix.iter()
+                .zip(&gamma)
+                .map(|(v, g)| (v * scale * *g as f64) as f32),
+        );
+    }
+    assert_near(&yt.to_f32(), &want, 1e-5, "fuse");
+}
+
+/// Inkling DSpark's recurrent step: `state = c + sigmoid(g) (state - c)`,
+/// `c = tanh(candidate)`, `latent = tanh(l)` from the joint projection plus
+/// its bias.
+#[test]
+fn spark_rnn_matches_the_cpu() {
+    let d = MetalDevice::new().unwrap();
+    let rank = 300;
+    let joint: Vec<f32> = noise(3 * rank, 3).iter().map(|v| v * 6.).collect();
+    let bias = noise(3 * rank, 4);
+    let state = noise(rank, 5);
+    let jt = Tensor::from_f32(&d, [3 * rank], DType::F32, &joint).unwrap();
+    let bt = Tensor::from_f32(&d, [3 * rank], DType::F32, &bias).unwrap();
+    let st = Tensor::from_f32(&d, [rank], DType::F32, &state).unwrap();
+    let lt = Tensor::zeros(&d, [rank], DType::F32).unwrap();
+    d.dispatch_hybrid(
+        "d_spark_rnn",
+        &[jt.binding(), bt.binding()],
+        &[st.binding(), lt.binding()],
+        &Params::default().u(rank).unwrap().0,
+        [rank.div_ceil(256), 1, 1],
+        [256, 1, 1],
+        0,
+    )
+    .unwrap();
+    let pre = |k: usize, i: usize| (joint[k * rank + i] + bias[k * rank + i]) as f64;
+    let (mut s, mut l) = (Vec::new(), Vec::new());
+    for (i, &old) in state.iter().enumerate().take(rank) {
+        let g = 1. / (1. + (-pre(0, i)).exp());
+        let c = pre(1, i).tanh();
+        s.push((c + g * (old as f64 - c)) as f32);
+        l.push(pre(2, i).tanh() as f32);
+    }
+    assert_near(&st.to_f32(), &s, 1e-5, "state");
+    assert_near(&lt.to_f32(), &l, 1e-5, "latent");
 }

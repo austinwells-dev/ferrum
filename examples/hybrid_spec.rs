@@ -327,7 +327,11 @@ fn main() -> Result<()> {
 
 /// Greedy: the target's top-2 logit margin after `prompt` + `prefix`.
 /// Sampling: how close that position's draw fell to an edge between tokens
-/// (`session::draw_margin`).
+/// (`session::draw_margin`). The forwards are the baseline's: the prompt
+/// but its last token, then that token and the prefix one at a time. A
+/// batched forward rounds differently, and on a sensitive model (Inkling 2)
+/// moving one row between kernels shifts the top logits by tenths after
+/// a few dozen tokens, so it would report a margin the baseline never saw.
 fn margin(rt: &Runtime, prompt: &[u32], prefix: &[u32], sampling: &SamplingParams) -> Result<f32> {
     let model = &rt.loaded.model;
     let mut state = HybridState::new(
@@ -336,12 +340,18 @@ fn margin(rt: &Runtime, prompt: &[u32], prefix: &[u32], sampling: &SamplingParam
         prompt.len() + prefix.len() + 1,
         model.max_forward_rows(),
     )?;
-    let mut all = prompt.to_vec();
-    all.extend_from_slice(prefix);
-    let Produced::Logits(logits) = model.forward(&rt.device, &mut state, &all, Output::Logits)?
-    else {
-        unreachable!()
-    };
+    let (body, last) = prompt.split_at(prompt.len() - 1);
+    if !body.is_empty() {
+        model.forward(&rt.device, &mut state, body, Output::None)?;
+    }
+    let mut logits = Vec::new();
+    for &t in last.iter().chain(prefix) {
+        let Produced::Logits(next) = model.forward(&rt.device, &mut state, &[t], Output::Logits)?
+        else {
+            unreachable!()
+        };
+        logits = next;
+    }
     if sampling.temperature > 0. {
         let pos = prompt.len() + prefix.len();
         return Ok(ferrum::hybrid::session::draw_margin(&logits, sampling, pos)? as f32);

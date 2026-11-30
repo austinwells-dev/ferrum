@@ -1,0 +1,9 @@
+chunk 0: ppl 7.4839 (llama.cpp 7.4183) mean KLD 0.001061 same top 98.43%
+chunk 1: ppl 7.9763 (llama.cpp 7.8568) mean KLD 0.002184 same top 98.04%
+chunk 2: ppl 5.9544 (llama.cpp 5.8776) mean KLD 0.002282 same top 97.52%
+chunk 3: ppl 4.9969 (llama.cpp 4.9544) mean KLD 0.002003 same top 97.94%
+chunk 4: ppl 4.6553 (llama.cpp 4.6223) mean KLD 0.002066 same top 98.12%
+chunk 5: ppl 5.0736 (llama.cpp 5.0471) mean KLD 0.002021 same top 98.24%
+chunk 6: ppl 5.0548 (llama.cpp 5.0289) mean KLD 0.001955 same top 98.15%
+chunk 7: ppl 5.1281 (llama.cpp 5.1001) mean KLD 0.002167 same top 98.19%
+positions 2040; Ferrum PPL 5.1281; llama.cpp PPL 5.1001; mean KLD 0.002167; median 0.000503; p99 0.019787; max 0.095512; same top-1 98.19%; 23.6 s
