@@ -508,10 +508,22 @@ fn gguf_drafter_rejects_what_it_cannot_run() {
         )
         .contains("logit_scale")
     );
+    // A logit scale of one is the identity (the Qwen4 DFlash2 drafter).
+    assert!(
+        error(
+            gguf_metadata(vec![("dflash.logit_scale", Meta::F32(1.))]),
+            &[]
+        )
+        .is_empty()
+    );
+    // Causal block attention loads and is carried in the config.
     let mut causal = gguf_metadata(vec![]);
     causal.retain(|(k, _)| *k != "dflash.attention.causal");
     causal.push(("dflash.attention.causal", Meta::Bool(true)));
-    assert!(error(causal, &[]).contains("causal"));
+    write_gguf(&path, Matrices::Bf16, causal, &[]);
+    assert!(open(&path).unwrap().0.causal);
+    write_gguf(&path, Matrices::Bf16, gguf_metadata(vec![]), &[]);
+    assert!(!open(&path).unwrap().0.causal);
     let mut mixed = gguf_metadata(vec![]);
     mixed.retain(|(k, _)| *k != "dflash.attention.sliding_window_pattern");
     mixed.push((
@@ -526,14 +538,24 @@ fn gguf_drafter_rejects_what_it_cannot_run() {
 fn gguf_tokenizer_must_match_the_target() {
     let mut target = std::collections::BTreeMap::new();
     target.insert(
+        "tokenizer.ggml.eos_token_id".to_string(),
+        MetadataValue::Uint32(248046),
+    );
+    target.insert(
         "tokenizer.ggml.pre".to_string(),
-        MetadataValue::String("qwen35".into()),
+        MetadataValue::String("qwen4".into()),
     );
     let mut draft = target.clone();
     assert!(check_tokenizer(&draft, &target).is_ok());
+    // Another pre-tokenizer over the same ids (Qwen4's DFlash2 GGUF).
     draft.insert(
         "tokenizer.ggml.pre".to_string(),
-        MetadataValue::String("llama-bpe".into()),
+        MetadataValue::String("qwen35".into()),
+    );
+    assert!(check_tokenizer(&draft, &target).is_ok());
+    draft.insert(
+        "tokenizer.ggml.eos_token_id".to_string(),
+        MetadataValue::Uint32(2),
     );
     assert!(check_tokenizer(&draft, &target).is_err());
 }
@@ -669,4 +691,121 @@ fn spark_rnn_matches_the_cpu() {
     }
     assert_near(&st.to_f32(), &s, 1e-5, "state");
     assert_near(&lt.to_f32(), &l, 1e-5, "latent");
+}
+
+/// The draft's block attention against an f64 CPU reference: context slots
+/// with stale tags and an out-of-window position are skipped, and with
+/// `causal` each row sees the block rows up to its own (the Qwen4 DFlash2
+/// drafter); without it, the whole block.
+#[test]
+fn draft_attention_matches_the_cpu() {
+    let d = MetalDevice::new().unwrap();
+    let (rows, heads, kv_heads, hd, ring, position, window) = (6, 4, 2, 128, 9, 20, 16);
+    let stride = kv_heads * hd;
+    let round =
+        |v: Vec<f32>| -> Vec<f32> { v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect() };
+    let q = round(
+        noise(rows * heads * hd, 11)
+            .iter()
+            .map(|v| v * 0.3)
+            .collect(),
+    );
+    let kc = round(noise(ring * stride, 12));
+    let vc = round(noise(ring * stride, 13));
+    let kn = round(noise(rows * stride, 14));
+    let vn = round(noise(rows * stride, 15));
+    // Slot 2 is from a rejected draft (tag at the block), slot 5 empty, slot 0
+    // falls out of the window for every row.
+    let tags: Vec<u32> = vec![2, 7, 25, 11, 12, u32::MAX, 14, 15, 19];
+    let tag_bytes: Vec<u8> = tags.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let f16 = |x: &[f32], n: usize| Tensor::from_f32(&d, [n, stride], DType::F16, x).unwrap();
+    let qt = Tensor::from_f32(&d, [rows, heads * hd], DType::F16, &q).unwrap();
+    let (kct, vct, knt, vnt) = (
+        f16(&kc, ring),
+        f16(&vc, ring),
+        f16(&kn, rows),
+        f16(&vn, rows),
+    );
+    let tt = Tensor::from_le_bytes(&d, [ring], DType::F32, &tag_bytes).unwrap();
+    for causal in [false, true] {
+        let out = Tensor::zeros(&d, [rows * heads * hd], DType::F32).unwrap();
+        d.dispatch_hybrid(
+            "d_attention",
+            &[
+                qt.binding(),
+                kct.binding(),
+                vct.binding(),
+                tt.binding(),
+                knt.binding(),
+                vnt.binding(),
+            ],
+            &[out.binding()],
+            &Params::default()
+                .u(rows)
+                .unwrap()
+                .u(heads)
+                .unwrap()
+                .u(kv_heads)
+                .unwrap()
+                .u(hd)
+                .unwrap()
+                .u(position)
+                .unwrap()
+                .u(ring)
+                .unwrap()
+                .u(window)
+                .unwrap()
+                .u(0)
+                .unwrap()
+                .u(usize::from(causal))
+                .unwrap()
+                .0,
+            [heads, rows, 1],
+            [128, 1, 1],
+            0,
+        )
+        .unwrap();
+        let mut want = Vec::new();
+        for r in 0..rows {
+            let qpos = (position + r) as u32;
+            for h in 0..heads {
+                let kvh = h / (heads / kv_heads);
+                let qv = &q[(r * heads + h) * hd..][..hd];
+                let mut keys: Vec<(&[f32], &[f32])> = Vec::new();
+                for (j, &t) in tags.iter().enumerate() {
+                    if t < position as u32 && qpos - t < window as u32 {
+                        let o = j * stride + kvh * hd;
+                        keys.push((&kc[o..o + hd], &vc[o..o + hd]));
+                    }
+                }
+                for j in 0..rows {
+                    if !causal || j <= r {
+                        let o = j * stride + kvh * hd;
+                        keys.push((&kn[o..o + hd], &vn[o..o + hd]));
+                    }
+                }
+                let s: Vec<f64> = keys
+                    .iter()
+                    .map(|(k, _)| qv.iter().zip(*k).map(|(a, b)| *a as f64 * *b as f64).sum())
+                    .collect();
+                let mx = s.iter().cloned().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = s.iter().map(|v| (v - mx).exp()).collect();
+                let l: f64 = e.iter().sum();
+                want.extend((0..hd).map(|i| {
+                    (keys
+                        .iter()
+                        .zip(&e)
+                        .map(|((_, v), w)| w * v[i] as f64)
+                        .sum::<f64>()
+                        / l) as f32
+                }));
+            }
+        }
+        assert_near(
+            &out.to_f32(),
+            &want,
+            2e-4,
+            if causal { "causal" } else { "block" },
+        );
+    }
 }

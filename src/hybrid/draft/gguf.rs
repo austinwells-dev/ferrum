@@ -140,7 +140,13 @@ impl DraftConfig {
                     *k,
                     "sample_from_anchor" | "has_confidence_head" | "final_logit_softcapping"
                 );
-            if !allowed && md.contains_key(&key(k)) {
+            // A scale of 1 changes nothing (Qwen4's DFlash2 GGUF writes
+            // `logit_scale = 1.0`).
+            let identity = matches!(
+                md.get(&key(k)),
+                Some(MetadataValue::Float32(v)) if *v == 1.
+            );
+            if !allowed && !identity && md.contains_key(&key(k)) {
                 return Err(bad(&format!("{} is not supported", key(k))));
             }
         }
@@ -159,9 +165,6 @@ impl DraftConfig {
             && act != "silu"
         {
             return Err(bad(&format!("hidden activation {act:?}")));
-        }
-        if let Some(MetadataValue::Bool(true)) = md.get(&key("attention.causal")) {
-            return Err(bad("causal drafts are not supported"));
         }
         let need = |k: &str| uint(md, &key(k));
         let hidden = need("embedding_length")?;
@@ -284,6 +287,10 @@ impl DraftConfig {
             rope_scale,
             conv,
             sliding,
+            causal: matches!(
+                md.get(&key("attention.causal")),
+                Some(MetadataValue::Bool(true))
+            ),
         })
     }
 }
@@ -405,11 +412,14 @@ pub(super) fn to_bf16(v: f32) -> u16 {
 }
 
 /// A drafter's tokenizer must be the target's: the draft embeds and reads
-/// out through the target's vocabulary.
+/// out through the target's vocabulary. The pre-tokenizer, which only splits
+/// text, is not compared: Qwen4's DFlash2 GGUF was converted as `qwen35`
+/// while the target says `qwen4`, over the same 248,320 tokens. (Drafter
+/// metadata is read without its large arrays, so the lists themselves are
+/// not compared.)
 pub fn check_tokenizer(draft: &Metadata, target: &Metadata) -> Result<()> {
     for k in [
         "tokenizer.ggml.model",
-        "tokenizer.ggml.pre",
         "tokenizer.ggml.bos_token_id",
         "tokenizer.ggml.eos_token_id",
     ] {

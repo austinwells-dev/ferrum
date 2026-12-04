@@ -4056,10 +4056,12 @@ struct DraftAttnArgs {
     uint ring;         // context slots
     uint window;       // a query at q sees context positions t with q - t < window
     uint uniform;      // nonzero: every row takes row 0's window (Inkling DSpark)
+    uint causal;       // nonzero: row r sees block rows 0..=r only
 };
 
 // Block attention of the draft: every query row sees the valid context slots
-// (tag < position, inside the window) and all block rows (non-causal).
+// (tag < position, inside the window) and all block rows, or with `causal`
+// the block rows up to its own.
 // q is pre-scaled. grid (heads, rows); threads 128 (4 SIMD groups split keys).
 kernel void d_attention(constant DraftAttnArgs & p [[buffer(7)]],
                         device const half * q [[buffer(0)]], device const half * kc [[buffer(1)]],
@@ -4091,6 +4093,7 @@ kernel void d_attention(constant DraftAttnArgs & p [[buffer(7)]],
             kr = kc + (ulong)j * stride + kvh * p.head_dim;
             vr = vc + (ulong)j * stride + kvh * p.head_dim;
         } else {
+            if (p.causal && j - p.ring > r) continue;
             kr = kn + (ulong)(j - p.ring) * stride + kvh * p.head_dim;
             vr = vn + (ulong)(j - p.ring) * stride + kvh * p.head_dim;
         }

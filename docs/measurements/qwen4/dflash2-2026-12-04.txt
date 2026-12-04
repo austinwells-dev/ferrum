@@ -1,0 +1,47 @@
+# Qwen4-35B-A3B with the DFlash2 GGUF drafter, 2026-12-04
+machine: Apple M5, 32 GB, on AC (59-66%)
+model: Qwen4-35B-A3B-UD-IQ4_XS, FERRUM_PLE_TABLE = engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+drafter: foobarbif/Qwen4-35B-A3B-DFlash2-GGUF dflash2-Qwen4-35B-A3B-Q8_0.gguf (431 MB, sha256 1e439e77...,
+  converted from RadixArk/Qwen4-35B-A3B-Dflash2; arch dflash, target layers 20,24,28,32,36 in llama's +1
+  convention, block 8, selector rank 256, top-k 16, conv 2/16, sliding window 2048, attention.causal = true,
+  logit_scale 1.0, tokenizer.ggml.pre qwen35 over the target's 248,320 tokens)
+branch: feat/qwen4-35b at 827a685 plus causal draft attention (this PR)
+command: hybrid_spec MODEL --drafter DRAFTER --prompts 3 --tokens 192 [--baseline] [--drafts K]
+
+## With --baseline (2 drafts, the MoE default)
+drafter dflash2 (dflash2-Qwen4-35B-A3B-Q8_0) (max 2 drafts); memory predicted 206.1 MiB, measured 204.8 MiB
+prompt 0: baseline 192 tokens, 31.5 tok/s
+prompt 0 chain: 192 tokens, 40.5 tok/s, acceptance 2.11 (91 steps), identical
+prompt 1: baseline 192 tokens, 30.7 tok/s
+prompt 1 chain: 192 tokens, 51.3 tok/s, acceptance 2.69 (71 steps), identical
+prompt 2: baseline 192 tokens, 27.1 tok/s
+prompt 2 chain: 192 tokens, 28.7 tok/s, acceptance 1.71 (112 steps), identical
+baseline: 29.63 tok/s
+chain: 37.93 tok/s, acceptance length 2.099, 2.0 drafts/step, draft 7.7 ms/step, verify 45.5 ms/step, accepted by depth 65% 45%, speedup 1.28x, greedy mismatches 0
+
+## Draft count sweep (no baseline pass), then MTP in the same session
+dflash2 drafts 2: chain 36.14 tok/s, acceptance length 2.099, draft 7.8 ms/step, verify 48.2 ms/step, accepted by depth 65% 45%
+dflash2 drafts 3: chain 38.81 tok/s, acceptance length 2.328, draft 7.8 ms/step, verify 50.2 ms/step, accepted by depth 64% 40% 29%
+dflash2 drafts 4: chain 26.75 tok/s, acceptance length 2.751, draft 9.2 ms/step, verify 91.6 ms/step, accepted by depth 73% 48% 31% 23%
+dflash2 drafts 6: chain 25.20 tok/s, acceptance length 2.861, draft 11.2 ms/step, verify 100.2 ms/step, accepted by depth 73% 43% 26% 18% 15% 11%
+mtp drafts 2:     chain 45.96 tok/s, acceptance length 2.146, draft 3.7 ms/step, verify 41.4 ms/step, accepted by depth 76% 38%
+
+## Causal against non-causal block attention (drafts 3, one-off build ignoring the flag)
+non-causal: chain 39.48 tok/s, acceptance length 2.319, accepted by depth 65% 39% 28%
+causal:     chain 38.81 tok/s, acceptance length 2.328 (above)
+The mask barely matters on these prompts; Ferrum follows the file, as llama.cpp does
+(common/speculative.cpp sets the draft context's causal flag from the model).
+
+## llama.cpp for comparison
+llama-server 72a780e6a -m MODEL -md DRAFTER --spec-type draft-dflash2 --spec-draft-n-max 3 -ngl 99 -ngld 99 -c 8192,
+/v1/chat/completions, temperature 0, max_tokens 192, the same three prompts:
+prompt 0: 37.71 tok/s, draft acceptance 107/250, mean len 2.27
+prompt 1: 59.01 tok/s, draft acceptance 137/162, mean len 3.54
+prompt 2: 30.51 tok/s, draft acceptance 86/311, mean len 1.83
+overall: 576 tokens in 14.56 s = 39.6 tok/s; 576 - 330 accepted = 246 steps, 2.34 tokens per step
+(its chat template opens a reasoning block, so the token streams are not the same as hybrid_spec's)
+
+## Conclusion
+DFlash2 runs correctly (identical greedy output, acceptance on par with llama.cpp's), but MTP stays the
+faster drafter for this model: its draft step is cheaper (3.7 against 7.8 ms) and its first-depth acceptance
+higher (76% against 65%). Past 3 drafts the 5-row verify reads many more experts (verify ~92 ms).

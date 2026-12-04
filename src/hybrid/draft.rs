@@ -6,9 +6,9 @@
 //! committed position is fused (`fc`, `hidden_norm`) and projected to K/V for
 //! each draft layer, then stored in a ring of `window` slots tagged with its
 //! position. A draft step embeds `[anchor, mask, ...]` with the target's
-//! embedding, runs the draft layers with non-causal attention over the valid
-//! context slots and the block itself, and reads draft tokens through the
-//! target's LM head.
+//! embedding, runs the draft layers with attention over the valid context
+//! slots and the block itself (the whole block, or with `causal` the rows up
+//! to each row's own), and reads draft tokens through the target's LM head.
 //!
 //! Drafters load from an HF checkpoint directory (`config.json` +
 //! `model.safetensors`) or from a GGUF written by llama.cpp's converter
@@ -84,6 +84,9 @@ pub struct DraftConfig {
     /// Per-layer sliding flags and their window, when only some layers
     /// slide (Inkling DSpark); `window` is then None.
     pub sliding: Option<(usize, Vec<bool>)>,
+    /// Block rows see only the block rows up to their own (HF `is_causal`,
+    /// GGUF `attention.causal`); otherwise the whole block.
+    pub causal: bool,
 }
 
 impl DraftConfig {
@@ -228,6 +231,11 @@ impl DraftConfig {
             rope_scale,
             conv,
             sliding: None,
+            causal: root
+                .get("is_causal")
+                .or_else(|| layer.get("is_causal"))
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -1351,6 +1359,7 @@ impl DraftModel {
                     .u(self.ring)?
                     .u(window)?
                     .u(usize::from(self.spark.is_some()))?
+                    .u(usize::from(c.causal))?
                     .0,
                 [c.heads, m, 1],
                 [128, 1, 1],
