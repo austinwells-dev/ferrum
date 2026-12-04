@@ -915,12 +915,14 @@ impl MetalDevice {
         const HYBRID: &str = concat!(
             include_str!("shaders/hybrid.metal"),
             include_str!("shaders/hybrid_mlx.metal"),
-            include_str!("shaders/inkling.metal")
+            include_str!("shaders/inkling.metal"),
+            include_str!("shaders/qsa.metal")
         );
         const IMAGE: &str = concat!(
             include_str!("shaders/hybrid.metal"),
             include_str!("shaders/hybrid_mlx.metal"),
             include_str!("shaders/inkling.metal"),
+            include_str!("shaders/qsa.metal"),
             include_str!("shaders/diffusion.metal"),
             include_str!("shaders/diffusion_vae.metal")
         );

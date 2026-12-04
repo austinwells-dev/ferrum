@@ -1,0 +1,11 @@
+# hybrid_qsa_check on Qwen3.8-Flash-Next, 2026-12-04
+machine: Apple M5, 32 GB
+model: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF, Q2_0 (2 shards, experts streamed)
+branch: feat/qwen4-35b at bbcdcfd (QSA threadgroups of up to 8 query heads; Qwen3.8 has 12 per KV head)
+prompt: 3,000 token ids (the Qwen4 reference prompt; the two models share the tokenizer)
+command: cargo run --release --example hybrid_qsa_check -- Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf ids.txt --skip-slow
+
+2000 tokens: chunks, then 64 single      cosine 0.999885  arg-max Some(38) vs Some(38)
+chunks, then 64 single tokens            cosine 0.999719  arg-max Some(38) vs Some(38)
+greedy 8 after the prompt                fresh [38, 19913, 81779, 2349, 1074, 71, 34098, 1509] | resumed at 1000 [38, 19913, 81779, 2349, 1074, 71, 34098, 1509]
+consistent

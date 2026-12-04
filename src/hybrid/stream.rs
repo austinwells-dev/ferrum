@@ -22,6 +22,23 @@ use std::{
 
 /// The three matrices of one expert, in arena part order.
 pub const PARTS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+
+/// Whether every routed expert matrix of `file` has one byte size, as an
+/// arena of equal slots needs.
+pub fn uniform_experts(file: &GgufFile, c: &HybridConfig) -> bool {
+    let Some(moe) = c.moe else { return false };
+    let mut sizes = (0..c.layers).flat_map(|l| {
+        PARTS.iter().map(move |p| {
+            file.tensor(&format!("blk.{l}.{p}.weight"))
+                .ok()
+                .map(|t| t.byte_len)
+        })
+    });
+    let Some(Some(first)) = sizes.next() else {
+        return false;
+    };
+    first % moe.experts == 0 && sizes.all(|s| s == Some(first))
+}
 const EMPTY: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, Default)]

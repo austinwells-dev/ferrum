@@ -11,6 +11,7 @@ use crate::{DType, Error, MetalDevice, Result, Tensor, metal::MetalBuffer};
 use std::cell::RefCell;
 
 mod inkling;
+mod qsa;
 mod qwen4exp;
 
 type Binding<'a> = (&'a MetalBuffer, usize, usize);
@@ -26,7 +27,7 @@ pub(crate) struct RelBias<'a> {
 }
 
 /// Little-endian kernel parameter block.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Params(pub(crate) Vec<u8>);
 impl Params {
     pub(crate) fn u(mut self, v: usize) -> Result<Self> {
@@ -254,6 +255,10 @@ pub struct HybridState {
     ple_pending: Vec<u32>,
     /// The n-gram length (0 without the embedding).
     ple_ngram: usize,
+    /// qwen4exp: the sparse-attention indexer's caches (`qsa`), and how many
+    /// of their block keys are current.
+    qsa: Option<qsa::QsaState>,
+    pooled_blocks: usize,
 }
 
 /// Rows of the K/V ring of sliding-window `layer` when a forward adds at most
@@ -322,6 +327,8 @@ impl HybridState {
             ple_tokens: Vec::new(),
             ple_pending: Vec::new(),
             ple_ngram: c.qwen4exp.as_ref().map_or(0, |q| q.ple.ngram),
+            qsa: qsa::new_state(d, c, capacity)?,
+            pooled_blocks: 0,
         };
         for layer in 0..c.layers {
             let ring = if c.is_attention(layer) {
@@ -387,6 +394,13 @@ impl HybridState {
             .iter()
             .flat_map(|v| v.iter().flatten())
             .chain(&self.ple)
+            .chain(self.qsa.iter().flat_map(|q| {
+                q.raw
+                    .iter()
+                    .chain(&q.pooled)
+                    .flatten()
+                    .chain(std::iter::once(&q.scores))
+            }))
             .map(|t| page(t.byte_size()))
             .sum()
     }
@@ -400,6 +414,7 @@ impl HybridState {
         self.media.clear();
         self.ple_tokens.clear();
         self.ple_pending.clear();
+        self.pooled_blocks = 0;
     }
     /// Whether every K/V row a forward at `position` reads is still intact:
     /// a ring layer must not have overwritten the start of that window.
@@ -540,13 +555,15 @@ impl HybridState {
         self.recurrent().chain(rings)
     }
     /// K/V caches of full-attention layers (one row per position), K then V
-    /// per layer: what a session saved to disk stores row by row.
+    /// per layer, then the indexer's raw keys (in the same format): what a
+    /// session saved to disk stores row by row.
     pub(crate) fn kv_linear(&self) -> impl Iterator<Item = &Tensor> {
         self.ring
             .iter()
             .zip(self.k.iter().zip(&self.v))
             .filter(|(ring, _)| **ring == 0)
             .flat_map(|(_, (k, v))| k.iter().chain(v))
+            .chain(self.qsa.iter().flat_map(|q| q.raw.iter().flatten()))
     }
     pub(crate) fn written(&self) -> usize {
         self.written
@@ -573,6 +590,8 @@ impl HybridState {
     /// Take `len` positions whose K/V rows were written from disk, with
     /// `written` for the rings a snapshot restore then copies in.
     pub(crate) fn adopt(&mut self, len: usize, written: usize, media: Vec<ImageSpan>) {
+        // Block keys pooled from the rows these replace are stale.
+        self.pooled_blocks = 0;
         self.len = len;
         self.written = written;
         self.media = media;
@@ -678,6 +697,7 @@ pub(crate) struct Scratch {
     pub(crate) candidates: Tensor,
     moe: Option<MoeScratch>,
     hc: Option<qwen4exp::HcScratch>,
+    qsa: Option<qsa::QsaScratch>,
     ink: Option<inkling::InkScratch>,
 }
 
@@ -784,7 +804,7 @@ pub fn spec_bytes(c: &HybridConfig, chunk: usize, g: &SpecGeometry) -> usize {
         total += f32s(capture * g.aux_layers.len() * c.hidden);
     }
     if g.final_hidden {
-        total += f32s(capture * c.hidden);
+        total += f32s(capture * mtp_width(c));
     }
     total += if c.variant == Variant::Lfm3 {
         // One B*x tape per short-conv layer. No g/beta tapes.
@@ -808,8 +828,17 @@ pub fn spec_bytes(c: &HybridConfig, chunk: usize, g: &SpecGeometry) -> usize {
 /// a K/V row (at most two bytes per element, so this overcounts).
 fn gather_width(c: &HybridConfig, g: &SpecGeometry) -> usize {
     (g.aux_layers.len() * c.hidden)
-        .max(c.hidden)
+        .max(mtp_width(c))
         .max(c.kv_heads * c.head_dim)
+}
+
+/// Width of the hidden state the target hands an MTP drafter per position:
+/// the output-normed row, or with hyper-connections the whole residual
+/// (every stream, before the head's mix).
+pub(crate) fn mtp_width(c: &HybridConfig) -> usize {
+    c.qwen4exp
+        .as_ref()
+        .map_or(c.hidden, |q| q.hc_streams * c.hidden)
 }
 
 /// Gated depthwise conv of one LFM3 short-conv layer. `tape`, when set, receives
@@ -1043,7 +1072,11 @@ pub fn scratch_bytes(c: &HybridConfig, chunk: usize, logit_rows: usize) -> usize
         true => super::stream::ahead_bytes(c, chunk),
         false => 0,
     };
-    total + qwen4exp::scratch_bytes(c, chunk) + inkling::scratch_bytes(c, chunk) + ahead
+    total
+        + qwen4exp::scratch_bytes(c, chunk)
+        + qsa::scratch_bytes(c, chunk)
+        + inkling::scratch_bytes(c, chunk)
+        + ahead
 }
 
 /// Bytes of a `HybridState` for `capacity` positions, page-rounded.
@@ -1052,7 +1085,8 @@ pub fn state_bytes(c: &HybridConfig, capacity: usize, max_rows: usize) -> usize 
 }
 
 /// K and V caches of every attention layer for `capacity` positions (ring
-/// layers hold `ring_rows` rows whatever the capacity).
+/// layers hold `ring_rows` rows whatever the capacity), and the sparse
+/// attention indexer's, which also grow with the context.
 pub fn kv_bytes(c: &HybridConfig, capacity: usize, max_rows: usize) -> usize {
     let row = c.kv_cache.row_bytes(c.kv_heads * c.head_dim);
     (0..c.layers)
@@ -1061,7 +1095,8 @@ pub fn kv_bytes(c: &HybridConfig, capacity: usize, max_rows: usize) -> usize {
             0 => 2 * page(capacity.next_multiple_of(32) * row),
             ring => 2 * page(ring * row),
         })
-        .sum()
+        .sum::<usize>()
+        + qsa::state_bytes(c, capacity)
 }
 
 /// The part of `kv_bytes` held by sliding-window rings, which does not grow
@@ -1158,6 +1193,7 @@ impl Scratch {
             token: f(&[1])?,
             candidates: f(&[c.vocab.div_ceil(1024) * 64])?,
             hc: qwen4exp::HcScratch::new(d, c, chunk)?,
+            qsa: qsa::QsaScratch::new(d, c, chunk)?,
             ink: inkling::InkScratch::new(d, c, chunk)?,
             moe: match c.moe {
                 None => None,
@@ -1221,6 +1257,7 @@ impl Scratch {
                 .as_ref()
                 .map_or(0, |m| m.tensors().iter().map(|t| page(t.byte_size())).sum())
             + self.hc.as_ref().map_or(0, qwen4exp::HcScratch::byte_size)
+            + self.qsa.as_ref().map_or(0, qsa::QsaScratch::byte_size)
             + self.ink.as_ref().map_or(0, inkling::InkScratch::byte_size)
     }
 }
@@ -1362,7 +1399,7 @@ impl HybridModel {
                 Some(f(&[capture, g.aux_layers.len() * c.hidden])?)
             },
             hidden: if g.final_hidden {
-                Some(f(&[capture, c.hidden])?)
+                Some(f(&[capture, mtp_width(c)])?)
             } else {
                 None
             },
@@ -1685,15 +1722,22 @@ impl HybridModel {
             let (Some(kc), Some(vc)) = (&state.k[layer], &state.v[layer]) else {
                 continue;
             };
-            for cache in [kc, vc] {
+            let kv_width = c.kv_heads * c.head_dim;
+            // The indexer's raw keys move with their rows like K.
+            let raw = state.qsa.as_ref().and_then(|q| q.raw[layer].as_ref());
+            let key_dim = c.qwen4exp.as_ref().map_or(0, |q| q.indexer.key_dim);
+            let caches = [(kc, kv_width), (vc, kv_width)]
+                .into_iter()
+                .chain(raw.map(|r| (r, key_dim)));
+            for (cache, width) in caches {
                 let args = Params::default()
                     .u(moved)?
-                    .u(c.kv_heads * c.head_dim)?
+                    .u(width)?
                     .u(cache.shape().dimensions()[0])?
                     .u(usize::from(c.kv_cache == KvCache::Q8))?
                     .u(state.ring[layer])?
                     .u(state.len)?;
-                let units = moved * c.kv_heads * c.head_dim;
+                let units = moved * width;
                 d.dispatch_hybrid(
                     "h_kv_gather",
                     &[cache.binding(), from.binding()],
@@ -2295,11 +2339,13 @@ impl HybridModel {
             m,
             pos,
             rope,
+            false,
         )
     }
 
     /// Attention of `m` rows at `pos..` against explicit K/V caches, which
     /// are rings of `ring` rows (see `ring_rows`) or linear (`ring` = 0).
+    /// `sparse`: only to the cells `qsa_select` picked for each row.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attention_with(
         &self,
@@ -2315,6 +2361,7 @@ impl HybridModel {
         m: usize,
         pos: usize,
         rope: &RopePlan,
+        sparse: bool,
     ) -> Result<()> {
         let c = &self.config;
         let spec = attn_spec(c, layer);
@@ -2388,22 +2435,25 @@ impl HybridModel {
         self.dump(d, "Qcur_full", layer, &qg)?;
         self.dump(d, "Kcur", layer, &k)?;
         self.dump(d, "Vcur", layer, &v)?;
-        self.flash_attention(
-            d,
-            s,
-            c.kv_cache,
-            &q,
-            kc,
-            vc,
-            &qg,
-            &att,
-            m,
-            pos,
-            spec,
-            a.sinks.as_ref(),
-            ring,
-            rope.tree.as_ref().map(|t| (t, rope.tree_root)),
-        )?;
+        match sparse {
+            true => self.qsa_flash(d, s, &q, kc, vc, &qg, &att, m, pos, spec.gated)?,
+            false => self.flash_attention(
+                d,
+                s,
+                c.kv_cache,
+                &q,
+                kc,
+                vc,
+                &qg,
+                &att,
+                m,
+                pos,
+                spec,
+                a.sinks.as_ref(),
+                ring,
+                rope.tree.as_ref().map(|t| (t, rope.tree_root)),
+            )?,
+        }
         if let Some(gate) = &a.head_gate {
             let logits = rows(&s.head_gate, 0, m, c.heads)?;
             Self::project(d, gate, xn, m, &logits)?;
@@ -3461,17 +3511,39 @@ impl HybridModel {
         Self::project(d, &f.down, &act, m, out)
     }
 
-    /// Debug aid (`FERRUM_HYBRID_DUMP=1`): complete queued work and print the
-    /// sum of `t`, named like llama.cpp's eval-callback tensors.
+    /// Debug aid: with `FERRUM_HYBRID_DUMP=1`, complete queued work and print
+    /// the sum of `t`; with `FERRUM_HYBRID_DUMP_DIR=DIR`, write it whole as
+    /// F32 under llama.cpp's eval-callback name (`tools/llama_dump`), for
+    /// `examples/hybrid_layer_check.rs` to compare.
     fn dump(&self, d: &MetalDevice, name: &str, layer: usize, t: &Tensor) -> Result<()> {
-        if flags().dump {
-            d.synchronize()?;
-            let values = t.to_f32();
+        self.dump_named(d, &format!("{name}-{layer}"), t)
+    }
+
+    /// `dump` under a whole name (llama.cpp's names for tensors of no layer
+    /// have no suffix: `result_norm`, `ple_embd`).
+    fn dump_named(&self, d: &MetalDevice, name: &str, t: &Tensor) -> Result<()> {
+        let f = flags();
+        if !f.dump && f.dump_dir.is_none() {
+            return Ok(());
+        }
+        d.synchronize()?;
+        let values = t.to_f32();
+        if f.dump {
             let sum: f64 = values.iter().map(|&v| v as f64).sum();
             eprintln!(
-                "dump {name}-{layer}: sum {sum:.6} first {:?}",
+                "dump {name}: sum {sum:.6} first {:?}",
                 &values[..values.len().min(4)]
             );
+        }
+        if let Some(dir) = &f.dump_dir {
+            let width = t
+                .shape()
+                .dimensions()
+                .last()
+                .copied()
+                .unwrap_or(values.len())
+                .max(1);
+            dump_to_dir(dir, name, width, &values)?;
         }
         Ok(())
     }
@@ -3773,12 +3845,14 @@ fn mlx_tables(d: &MetalDevice, halves: usize, sums: usize) -> Result<(Tensor, Te
 /// - `FERRUM_HYBRID_REFERENCE_ATTENTION=1`: scalar online-softmax attention.
 /// - `FERRUM_HYBRID_SIMD_ATTENTION=1`: simdgroup-matrix attention everywhere.
 /// - `FERRUM_HYBRID_DUMP=1`: print sums of intermediate tensors.
+/// - `FERRUM_HYBRID_DUMP_DIR=DIR`: write them whole (`dump_to_dir`).
 struct Flags {
     exact: bool,
     reference_attention: bool,
     simd_attention: bool,
     legacy_attention: bool,
     dump: bool,
+    dump_dir: Option<std::path::PathBuf>,
 }
 
 fn flags() -> &'static Flags {
@@ -3792,8 +3866,47 @@ fn flags() -> &'static Flags {
             // Pre-verify-kernel routing for 2..15 query tokens (F16 only).
             legacy_attention: on("FERRUM_HYBRID_LEGACY_ATTENTION"),
             dump: on("FERRUM_HYBRID_DUMP"),
+            dump_dir: std::env::var_os("FERRUM_HYBRID_DUMP_DIR").map(Into::into),
         }
     })
+}
+
+/// Append `values` (rows of `width`) as `DIR/NAME.f32` and a line of
+/// `DIR/index.tsv` in `tools/llama_dump`'s format. A name written twice in
+/// one process gets `#1`, `#2`, ... as llama.cpp's dumper does.
+fn dump_to_dir(dir: &std::path::Path, name: &str, width: usize, values: &[f32]) -> Result<()> {
+    use std::io::Write;
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
+        std::sync::Mutex::new(None);
+    let io = |e: std::io::Error| Error::Config(format!("dump to {}: {e}", dir.display()));
+    let name = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let k = seen
+            .get_or_insert_with(Default::default)
+            .entry(name.to_string())
+            .or_default();
+        let named = match *k {
+            0 => name.to_string(),
+            n => format!("{name}#{n}"),
+        };
+        *k += 1;
+        named
+    };
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let file = format!("{}.f32", name.replace(['/', '#', ' '], "_"));
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.join(&file), bytes).map_err(io)?;
+    let mut index = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("index.tsv"))
+        .map_err(io)?;
+    writeln!(
+        index,
+        "{file}\t{name}\t{width}\t{}\t1\t1",
+        values.len() / width
+    )
+    .map_err(io)
 }
 
 fn exact_math() -> bool {
@@ -3962,6 +4075,8 @@ mod tests {
             ple_tokens: Vec::new(),
             ple_pending: Vec::new(),
             ple_ngram: 0,
+            qsa: None,
+            pooled_blocks: 0,
         };
         // Text only: a plain offset.
         let plan = state.rope_plan(&d, 17, 4).unwrap();
@@ -4567,6 +4682,8 @@ mod tests {
             ple_tokens: Vec::new(),
             ple_pending: Vec::new(),
             ple_ngram: 0,
+            qsa: None,
+            pooled_blocks: 0,
         };
         // Nothing overwritten yet: any position resumes.
         assert!(state(1000).can_resume(10));

@@ -1,0 +1,27 @@
+# Qwen4-35B-A3B MTP drafting, 2026-12-04
+machine: Apple M5, 32 GB
+model: Qwen4-35B-A3B-UD-IQ4_XS, FERRUM_PLE_TABLE = engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+branch: feat/qwen4-35b at 342f297 (MTP block; full-vocabulary draft head)
+command: hybrid_spec MODEL --drafter mtp --prompts 3 --tokens 192 [--baseline] [--vocab N] [--drafts K]
+
+## Full vocabulary, 3 drafts, with --baseline
+prompt 0: baseline 192 tokens, 31.1 tok/s
+prompt 0 chain: 192 tokens, 34.4 tok/s, acceptance 2.25 (85 steps), identical
+prompt 1: baseline 192 tokens, 32.9 tok/s
+prompt 1 chain: 192 tokens, 42.4 tok/s, acceptance 2.78 (69 steps), identical
+prompt 2: baseline 192 tokens, 31.5 tok/s
+prompt 2 chain: 192 tokens, 29.3 tok/s, acceptance 1.98 (97 steps), identical
+baseline: 31.81 tok/s
+chain: 34.56 tok/s, acceptance length 2.291, 3.0 drafts/step, draft 14.7 ms/step, verify 50.0 ms/step, accepted by depth 78% 40% 11%, speedup 1.09x, greedy mismatches 0
+
+## Draft vocabulary and depth (no baseline pass)
+vocab 32768 drafts 2: chain 47.96 tok/s, acceptance length 2.146, draft 3.3 ms/step, verify 39.9 ms/step, accepted by depth 76% 38%
+vocab 32768 drafts 3: chain 41.94 tok/s, acceptance length 2.260, draft 4.6 ms/step, verify 47.9 ms/step, accepted by depth 76% 39% 11%
+vocab 65536 drafts 2: chain 41.98 tok/s, acceptance length 2.170, draft 4.7 ms/step, verify 45.4 ms/step, accepted by depth 77% 40%
+vocab 65536 drafts 3: chain 38.18 tok/s, acceptance length 2.282, draft 6.2 ms/step, verify 52.0 ms/step, accepted by depth 77% 41% 11%
+
+c69ff4b makes 32,768 the Qwen4 default; MoE targets already default to 2 drafts.
+Plain decoding on the same build (hybrid_bench tg128): 36.45–38.17 tok/s (speed-abba-2026-12-04.txt), so 47.96 is about 1.26–1.32x.
+
+## llama.cpp's own MTP for comparison (llama-server 72a780e6a, --spec-type draft-mtp --spec-draft-n-max 3, T 0, 192 tokens, 3 chat prompts)
+predicted 33.27 / 32.13 / 33.70 tok/s; drafts accepted 101/267, 98/275, 102/263 (about 2.1 tokens per step)

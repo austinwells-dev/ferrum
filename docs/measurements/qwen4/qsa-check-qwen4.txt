@@ -1,0 +1,8 @@
+# hybrid_qsa_check on Qwen4-35B-A3B UD-IQ4_XS, 2026-12-04 (Apple M5, 32 GB; feat/qwen4-35b at c69ff4b plus the QSA group change; FERRUM_PLE_TABLE = the engram Q8_0 table)
+# command: cargo run --release --example hybrid_qsa_check -- Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ids.txt  (3,000 ids)
+
+2000 tokens: chunks, then 64 single      cosine 0.997933  arg-max Some(38) vs Some(38)
+chunks, then 64 single tokens            cosine 0.995289  arg-max Some(38) vs Some(38)
+chunks to 2040, then single tokens       cosine 0.992510  arg-max Some(38) vs Some(38)
+greedy 8 after the prompt                fresh [38, 19913, 81779, 2349, 1074, 71, 34098, 1509] | resumed at 1000 [38, 19913, 81779, 2349, 1074, 71, 34098, 1509]
+consistent

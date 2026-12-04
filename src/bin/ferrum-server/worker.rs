@@ -251,10 +251,16 @@ fn run(
                 },
             )
         };
+        // Another model shares the --model's --context; where that doesn't
+        // fit, it takes the largest context that does.
+        let model_options = PlanOptions {
+            fit_context: !first,
+            ..options
+        };
         match serve(
             &current,
             first,
-            options,
+            model_options,
             &model_spec,
             &model_vision,
             &model_tuning,

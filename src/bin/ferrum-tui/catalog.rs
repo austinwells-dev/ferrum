@@ -653,6 +653,7 @@ pub fn check(path: &Path) -> Checked {
     let pre_ok = match arch.as_str() {
         "flint" | "spark2_5" | "inkling2" => pre.as_deref() == Some(arch.as_str()),
         "lfm3" => pre.as_deref() == Some("lfm2"),
+        "qwen4exp" => matches!(pre.as_deref(), Some("qwen35" | "qwen4")),
         _ => pre.as_deref() == Some("qwen35"),
     };
     if text("tokenizer.ggml.model").as_deref() != Some("gpt2") || !pre_ok {
@@ -695,7 +696,12 @@ pub fn check(path: &Path) -> Checked {
         // qwen4exp keeps its hyper-connection, router, indexer, gate and
         // n-gram weights in BF16 (some 1-D) and its n-gram conv in F16; its
         // loader reads every one of them.
-        let qwen4exp_ok = arch == "qwen4exp" && matches!(t.type_id, 1 | 30);
+        // The n-gram table is read row by row on the host (`hybrid::ple`),
+        // which decodes more formats than the GPU kernels.
+        let qwen4exp_ok = arch == "qwen4exp"
+            && (matches!(t.type_id, 1 | 30)
+                || (t.name == "per_layer_token_embd.weight"
+                    && matches!(t.type_id, 3 | 7 | 8 | 20)));
         let supported = if t.dimensions.len() <= 1 {
             t.type_id == 0 || qwen4exp_ok
         } else {
