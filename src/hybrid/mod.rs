@@ -319,8 +319,9 @@ fn tokenizer(file: &GgufFile, vocab: usize) -> Result<(Tokenizer, Vec<u32>)> {
     let (patterns, nfc, ignore_merges): (&[&str], bool, bool) = match pre {
         "qwen35" => (&[QWEN35_PATTERN], true, false),
         // Qwen4: the Qwen3.5 split, but tiktoken-encoded: a pre-token that is
-        // one vocab entry is kept whole (llama.cpp, #33626).
-        "qwen4" => (&[QWEN35_PATTERN], true, true),
+        // one vocab entry is kept whole, and no NFC (llama.cpp, #33626;
+        // checked with llama-tokenize on combining marks).
+        "qwen4" => (&[QWEN35_PATTERN], false, true),
         "flint" => (&FLINT_PATTERNS, false, false),
         "spark2_5" => (&SPARK_PATTERNS, false, false),
         "lfm2" => (&[LFM2_PATTERN], false, true),
