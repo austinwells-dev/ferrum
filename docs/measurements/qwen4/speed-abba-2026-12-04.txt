@@ -1,0 +1,55 @@
+# Qwen4-35B-A3B speed: A-B-B-A and llama-bench, 2026-12-04
+machine: Apple M5, 32 GB. The Mac ran on battery for at least round 2 (it was found at 60% during it).
+model: Qwen4-35B-A3B-UD-IQ4_XS (2 shards; n-gram table: shard 2's IQ4_NL)
+A: feat/qwen4-35b at 342f297 (before the perf commit); B: c69ff4b (Q6_K one-block rows, parallel n-gram reads, MTP vocab)
+command: caffeinate -dims; scripts/phase7a_cpu_preflight.py (PHASE7A_PREFLIGHT_IGNORE=dasd) before each run;
+         hybrid_bench MODEL --pp 512 --tg 128
+Round 2's first A was started twice: the first attempt was interrupted after its run (35.77 tok/s), the rerun printed tg 27.79 ± 17.87 (a stall; not counted for best-of).
+
+== round 1 A
+| Qwen4-35B-A3B | pp512 | 748.97 ± 0.45 |
+| Qwen4-35B-A3B | tg128 | 36.45 ± 0.27 |
+decode step: wall 32.28 ms; 1373 dispatches in 4 command buffers; encode 0.53 ms; wait 25.65 ms; GPU 25.85 ms
+== round 1 B
+| Qwen4-35B-A3B | pp512 | 744.55 ± 6.69 |
+| Qwen4-35B-A3B | tg128 | 36.95 ± 0.49 |
+decode step: wall 29.61 ms; 1373 dispatches in 4 command buffers; encode 0.57 ms; wait 25.60 ms; GPU 25.88 ms
+== round 1 B
+| Qwen4-35B-A3B | pp512 | 750.17 ± 1.40 |
+| Qwen4-35B-A3B | tg128 | 36.36 ± 0.29 |
+decode step: wall 27.78 ms; 1373 dispatches in 4 command buffers; encode 0.53 ms; wait 26.47 ms; GPU 26.68 ms
+== round 1 A
+| Qwen4-35B-A3B | pp512 | 737.07 ± 11.66 |
+| Qwen4-35B-A3B | tg128 | 36.17 ± 0.29 |
+decode step: wall 29.75 ms; 1373 dispatches in 4 command buffers; encode 0.67 ms; wait 27.00 ms; GPU 27.29 ms
+== round 2 A
+| Qwen4-35B-A3B | pp512 | 749.76 ± 2.87 |
+| Qwen4-35B-A3B | tg128 | 35.77 ± 0.80 |
+decode step: wall 36.54 ms; 1373 dispatches in 4 command buffers; encode 0.66 ms; wait 29.78 ms; GPU 29.95 ms
+== round 2 B
+== round 2 A
+| Qwen4-35B-A3B | pp512 | 764.88 ± 2.84 |
+| Qwen4-35B-A3B | tg128 | 27.79 ± 17.87 |
+decode step: wall 31.06 ms; 1373 dispatches in 4 command buffers; encode 0.58 ms; wait 25.46 ms; GPU 25.60 ms
+== round 2 B
+| Qwen4-35B-A3B | pp512 | 771.63 ± 8.38 |
+| Qwen4-35B-A3B | tg128 | 37.77 ± 0.67 |
+decode step: wall 28.00 ms; 1373 dispatches in 4 command buffers; encode 0.81 ms; wait 26.17 ms; GPU 26.42 ms
+== round 2 B
+| Qwen4-35B-A3B | pp512 | 750.52 ± 5.83 |
+| Qwen4-35B-A3B | tg128 | 38.48 ± 0.94 |
+decode step: wall 29.76 ms; 1373 dispatches in 4 command buffers; encode 0.84 ms; wait 27.91 ms; GPU 28.19 ms
+== round 2 A
+| Qwen4-35B-A3B | pp512 | 767.14 ± 7.14 |
+| Qwen4-35B-A3B | tg128 | 38.17 ± 0.79 |
+decode step: wall 33.35 ms; 1373 dispatches in 4 command buffers; encode 0.59 ms; wait 26.66 ms; GPU 26.76 ms
+== llama-bench
+| qwen4exp 35B.A3B IQ4_XS - 4.25 bpw |  29.83 GiB |    56.38 B | MTL,BLAS   |       4 |           pp512 |        730.53 ± 1.65 |
+| qwen4exp 35B.A3B IQ4_XS - 4.25 bpw |  29.83 GiB |    56.38 B | MTL,BLAS   |       4 |           tg128 |         32.98 ± 4.11 |
+
+llama-bench, earlier the same day (same build 72a780e6a, -p 512 -n 128 -r 2):
+| qwen4exp 35B.A3B IQ4_XS - 4.25 bpw | pp512 | 729.10 ± 2.79 |
+| qwen4exp 35B.A3B IQ4_XS - 4.25 bpw | tg128 | 36.51 ± 0.48 |
+
+Best of N: A pp512 767.1, tg128 38.17 (spread 36.17–38.17); B pp512 771.6, tg128 38.48 (spread 36.36–38.48).
+B against A is within the run-to-run spread. llama.cpp best: pp512 730.5, tg128 36.51.

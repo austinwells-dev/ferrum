@@ -69,7 +69,9 @@ hf download peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP \
   Tiel-Coder-35B-A3B-MTP-UD-IQ4_XS.gguf --local-dir ~/models
 ```
 
-**Qwen3.8-Flash-Next is supported.** The Q2_0 pack loads in the CLI, server and TUI, with its experts streamed from the SSD: 16.8–18.4 tok/s decode and 232–315 tok/s prefill on a 32 GB M5, and 26.5 tok/s (1.42×) with a DFlash2 drafter in the TUI chat benchmark. The sparse-attention indexer is not loaded, so past 2,048 tokens Ferrum attends to every position, which the model was not trained to do. Contexts past 2,048 are not validated ([details](docs/models.md#qwen38-flash-next)).
+**Qwen3.8-Flash-Next is supported.** The Q2_0 pack loads in the CLI, server and TUI, with its experts streamed from the SSD: 16.8–18.4 tok/s decode and 232–315 tok/s prefill on a 32 GB M5, and 26.5 tok/s (1.42×) with a DFlash2 drafter in the TUI chat benchmark. Its sparse-attention indexer selects past 2,051 tokens as llama.cpp's does; on this pack that is checked for consistency, not against llama.cpp ([details](docs/models.md#qwen38-flash-next)).
+
+**Qwen4-35B-A3B is supported** (Unsloth's UD-IQ4_XS, the same `qwen4exp` architecture, whole in memory with its n-gram table read from the SSD): 771.6 tok/s prefill and 38.5 tok/s decode on a 32 GB M5 against `llama-bench`'s 730.5 and 36.5, KLD 0.012 against llama.cpp's Metal output, and 48.0 tok/s (about 1.3×) with its own MTP block ([details](docs/models.md#qwen4-35b-a3b)).
 
 **Also supported, with the gaps in [models.md](docs/models.md):** Flint (unsloth, 49 layers, 256 experts, sliding windows and sinks), Spark-X2.6-4B (XHToken, dense, sliding windows and per-head gates), Inkling 2 Mini (Thinking Machines: a looped MoE with attention over depth; text and still images) and LFM3 (LiquidAI: LFM3-1.7B text, LFM3-VL-2B still images and LFM3-Audio-2B speech input). One quant each of Flint, Spark and Inkling is validated. LFM3's checks are in [models.md](docs/models.md#lfm3-17b), [models.md](docs/models.md#lfm3-vl-2b) and [models.md](docs/models.md#lfm3-audio-2b). LFM3-Omni is not supported.
 
@@ -77,6 +79,7 @@ hf download peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP \
 |---|---|---|---|
 | Flint Preview (MoE) | [`unsloth/flint-GGUF`](https://huggingface.co/unsloth/flint-GGUF) | `flint-UD-Q3_K_XL.gguf` | 18.5 GB |
 | Qwen3.8-Flash-Next (MoE, experts streamed) | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | `Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf` and `-00002-of-00002.gguf` | 37.6 + 28.8 GB |
+| Qwen4-35B-A3B (MoE, n-gram table on SSD) | [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` and `-00002-of-00002.gguf` | 20.5 + 11.5 GB |
 | Spark-X2.6-4B (dense) | [`XHToken/Spark-X2.6-4B-GGUF`](https://huggingface.co/XHToken/Spark-X2.6-4B-GGUF) | `Spark-X2.6-4B-Q4_K_M.gguf` | 3.5 GB |
 | Inkling 2 Mini (looped MoE, still images) | [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `Inkling-2-Mini-UD-Q4_K_XL.gguf` and `mmproj-F16.gguf` | 17.6 GB + 639 MB |
 | LFM3-1.7B (text) | [`LiquidAI/LFM3-1.7B-GGUF`](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) | `LFM3-1.7B-Q4_K_M.gguf` | 1.1 GB |
@@ -246,7 +249,7 @@ Weight formats: safetensors (F32/F16/BF16), GGUF Q4/Q5/Q6/Q8 including K-quants 
 
 - Apple Silicon only. Everything was developed and measured on an M5; older chips should work but haven't been validated, and `ferrum info` reports what your GPU supports.
 - Batch size 1. `ferrum-server --parallel N` serves up to 8 requests at once in separate sessions that take turns on the GPU, so their streams interleave but total throughput is that of one request.
-- The server and TUI run Qwen3.5-family hybrids (GGUF, and dense MLX 4-bit checkpoints, one of which is checked), Qwen3.8-Flash-Next (the Q2_0 pack; its sparse-attention indexer is not loaded, and contexts past 2,048 are not validated), and Flint, Spark, Inkling 2 Mini (text and still images; DSpark and prompt-lookup speculation, chains only) and LFM3 text, still images and speech input. LFM3-Omni is not supported. Other architectures go through the developer runner, built with `--features legacy-engine`. Open gaps: [models.md](docs/models.md).
+- The server and TUI run Qwen3.5-family hybrids (GGUF, and dense MLX 4-bit checkpoints, one of which is checked), Qwen3.8-Flash-Next (the Q2_0 pack) and Qwen4-35B-A3B (UD-IQ4_XS; MTP chains, no draft trees, no vision), and Flint, Spark, Inkling 2 Mini (text and still images; DSpark and prompt-lookup speculation, chains only) and LFM3 text, still images and speech input. LFM3-Omni is not supported. Other architectures go through the developer runner, built with `--features legacy-engine`. Open gaps: [models.md](docs/models.md).
 - Vision supports the Qwen3-VL projector, LFM3-VL and Inkling 2 still images. No video. LFM3-Audio hears WAV clips of up to 120 s each (also the TUI's Audio tab); it does not speak.
 - Image generation and editing (`ferrum-cli image`, `ferrum-server --image-model` with `/v1/images/generations` and `/v1/images/edits`, the TUI Image tab, and the chat and agent tool `generate_image`) supports Qwen-Image-2.1-Turbo from safetensors, and the base model's transformer from GGUF; a new 1024² picture takes about 69 s ([server.md](docs/server.md#image-generation)). The base schedule has no guidance and is not checked against diffusers.
 - No training and no language bindings.

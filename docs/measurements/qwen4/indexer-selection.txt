@@ -1,0 +1,11 @@
+# Indexer block selection against llama.cpp, 2026-12-04
+machine: Apple M5, 32 GB; model Qwen4-35B-A3B-UD-IQ4_XS; reference llama.cpp 72a780e6a Metal via tools/llama_dump on a 3,000-token prompt (indexer_top_k-L)
+ours: FERRUM_HYBRID_DUMP_DIR dump of one 3,000-token forward on feat/qwen4-35b during the QSA commit (4e2edd8)
+per attention layer L, rows 2051..2999 (where the indexer selects): overlap of the two 512-block sets
+
+3 rows>=2051 overlap of 512: mean 511.84 min 508  exact rows 803/949 worst row 2733
+7 rows>=2051 overlap of 512: mean 511.67 min 508  exact rows 664/949 worst row 2764
+11 rows>=2051 overlap of 512: mean 511.17 min 503  exact rows 414/949 worst row 2788
+15 rows>=2051 overlap of 512: mean 510.07 min 491  exact rows 150/949 worst row 2930
+23 rows>=2051 overlap of 512: mean 507.20 min 385  exact rows 41/949 worst row 2934
+39 rows>=2051 overlap of 512: mean 506.55 min 474  exact rows 29/949 worst row 2937
