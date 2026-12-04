@@ -8,7 +8,11 @@
 // mixes of a layer, say) gets `#1`, `#2`, ... in order of evaluation.
 //
 //   dump MODEL.gguf OUT_DIR (--prompt TEXT | --ids FILE) [--filter REGEX]
-//        [--ngl N] [--cpu REGEX]
+//        [--ngl N] [--cpu REGEX] [--shard PATH]
+//
+// --shard loads the model from MODEL.gguf and PATH as its splits (llama.cpp's
+// `--ple`), e.g. a qwen4exp n-gram table from Unsloth's `engram/` folder in
+// place of the model's own second shard.
 //
 // --cpu keeps the tensors whose names match REGEX in host memory (as
 // llama.cpp's `-ot REGEX=CPU`), e.g. `per_layer_token_embd` for qwen4exp,
@@ -104,14 +108,14 @@ static bool callback(ggml_tensor * t, bool ask, void * user) {
 int main(int argc, char ** argv) {
     if (argc < 5) {
         std::fprintf(stderr,
-                     "usage: %s MODEL OUT_DIR (--prompt TEXT | --ids FILE) [--filter REGEX] [--ngl N] [--cpu REGEX]\n",
+                     "usage: %s MODEL OUT_DIR (--prompt TEXT | --ids FILE) [--filter REGEX] [--ngl N] [--cpu REGEX] [--shard PATH]\n",
                      argv[0]);
         return 2;
     }
     const std::string model_path = argv[1];
     Dump d;
     d.dir = argv[2];
-    std::string prompt, ids_file, filter = ".*", cpu;
+    std::string prompt, ids_file, filter = ".*", cpu, shard;
     int ngl = 999;
     for (int i = 3; i + 1 < argc; i += 2) {
         const std::string k = argv[i];
@@ -120,6 +124,7 @@ int main(int argc, char ** argv) {
         else if (k == "--filter") filter = argv[i + 1];
         else if (k == "--ngl") ngl = std::atoi(argv[i + 1]);
         else if (k == "--cpu") cpu = argv[i + 1];
+        else if (k == "--shard") shard = argv[i + 1];
         else { std::fprintf(stderr, "unknown flag %s\n", k.c_str()); return 2; }
     }
     d.filter = std::regex(filter);
@@ -133,7 +138,13 @@ int main(int argc, char ** argv) {
         overrides.push_back({nullptr, nullptr});
         mp.tensor_buft_overrides = overrides.data();
     }
-    llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
+    llama_model * model = nullptr;
+    if (shard.empty()) {
+        model = llama_model_load_from_file(model_path.c_str(), mp);
+    } else {
+        const char * paths[] = {model_path.c_str(), shard.c_str()};
+        model = llama_model_load_from_splits(paths, 2, mp);
+    }
     if (!model) {
         std::fprintf(stderr, "cannot load %s\n", model_path.c_str());
         return 1;

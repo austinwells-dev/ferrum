@@ -21,6 +21,9 @@ use std::{
 };
 
 const TABLE: &str = "per_layer_token_embd.weight";
+/// An optional F32 scalar every row is multiplied by (llama.cpp reads it from
+/// any split).
+const TABLE_SCALE: &str = "per_layer_token_embd.scale";
 /// Threads that read a prompt's n-gram rows (SSDs want many reads in flight).
 const GATHER_THREADS: usize = 16;
 const KVALUES: [f32; 16] = [
@@ -138,6 +141,7 @@ pub struct PleTable {
     row_bytes: usize,
     row_dim: usize,
     rows: u64,
+    scale: f32,
 }
 
 impl PleTable {
@@ -152,6 +156,7 @@ impl PleTable {
             Some(table) => vec![PathBuf::from(table)],
             None => shards(path),
         };
+        let scale = table_scale(candidates.iter().chain(&shards(path)))?;
         for candidate in candidates {
             let file = GgufFile::open_untagged(&candidate)?;
             let Ok(info) = file.tensor(TABLE) else {
@@ -194,6 +199,7 @@ impl PleTable {
                 row_bytes,
                 row_dim: p.row_dim,
                 rows,
+                scale,
             });
         }
         Err(Error::Weight {
@@ -232,9 +238,34 @@ impl PleTable {
             self.file
                 .read_exact_at(&mut raw, self.base + r * self.row_bytes as u64)?;
             self.format.decode(&raw, dst);
+            if self.scale != 1. {
+                dst.iter_mut().for_each(|v| *v *= self.scale);
+            }
         }
         Ok(())
     }
+}
+
+/// `TABLE_SCALE` from the first of `paths` that holds it, else 1.
+fn table_scale<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Result<f32> {
+    for path in paths {
+        let Ok(file) = GgufFile::open_untagged(path) else {
+            continue;
+        };
+        let Ok(info) = file.tensor(TABLE_SCALE) else {
+            continue;
+        };
+        if info.type_id != 0 || info.byte_len != 4 {
+            return Err(Error::Weight {
+                name: TABLE_SCALE.into(),
+                message: "expected one F32 value".into(),
+            });
+        }
+        let mut b = [0u8; 4];
+        File::open(path)?.read_exact_at(&mut b, file.tensor_data_offset() + info.offset)?;
+        return Ok(f32::from_le_bytes(b));
+    }
+    Ok(1.)
 }
 
 /// `path` first, then the other shards of a `-NNNNN-of-MMMMM.gguf` split.
