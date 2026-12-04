@@ -118,6 +118,7 @@ at most 8 clips. Numbers and the other limits:
   parsing tests cover the position bookkeeping, reuse rules and request handling;
   `request_budgets_stay_within_the_projector_cap` and `reads_per_image_detail_and_token_limits` cover
   per-request sizes.
+* Qwen4-35B-A3B (`mmproj-F16.gguf`): `examples/hybrid_vision_parity` against `llama-mtmd-cli` gives cosine 0.99996 on a 512×512 picture and 0.99993 on a 2580×860 chart scaled to 990 tokens; a translucent PNG differs because Ferrum shows transparent pixels on white and llama.cpp drops alpha ([record](measurements/qwen4/vision-2026-12-04.txt)).
 * End to end on Qwen3.8-27B (UD-Q4_K_XL) and Tiel-Coder 35B-A3B (BF16 projector): the description of a
   test picture agrees with `llama-mtmd-cli` at temperature 0 (same shapes, colours and layout in near-identical wording), multi-turn conversations
   with the image in history reuse the cache, and text after an image answers correctly.
