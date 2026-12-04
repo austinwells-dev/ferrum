@@ -131,7 +131,9 @@ impl MemoryPlan {
 }
 
 /// Weight bytes the loader will allocate: every trunk tensor, page-rounded,
-/// plus a second embedding copy when the output projection is tied.
+/// plus a second embedding copy when the output projection is tied. The
+/// n-gram table stays in the file (`ple`), also when it shares the model's
+/// only shard.
 pub fn weight_bytes(file: &GgufFile, c: &HybridConfig) -> usize {
     let trunk = |name: &str| match name.strip_prefix("blk.") {
         Some(rest) => rest
@@ -144,7 +146,7 @@ pub fn weight_bytes(file: &GgufFile, c: &HybridConfig) -> usize {
     let mut total: usize = file
         .tensors()
         .values()
-        .filter(|t| trunk(&t.name))
+        .filter(|t| trunk(&t.name) && t.name != super::ple::TABLE)
         .map(|t| match super::weights::quantizes_hc(&t.name, t.type_id) {
             // BF16 to Q8_0: 34 bytes per 32 values in place of 64.
             true => page(t.byte_len / 64 * 34),

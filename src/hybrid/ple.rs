@@ -1,7 +1,7 @@
 //! qwen4exp's n-gram hash embedding ("PLE"): every token gathers one row per
 //! head of a table of 160M-320M rows that no Mac holds in memory, so the rows
 //! are read from the file on the host as each token arrives. The table is
-//! IQ4_NL, Q5_1, Q8_0 or BF16, and `FERRUM_PLE_TABLE=PATH` reads it from
+//! IQ4_NL, Q4_1, Q5_1, Q8_0 or BF16, and `FERRUM_PLE_TABLE=PATH` reads it from
 //! another GGUF than the model's own second shard (Unsloth's `engram/`
 //! files, llama.cpp's `--ple`).
 //!
@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const TABLE: &str = "per_layer_token_embd.weight";
+pub(crate) const TABLE: &str = "per_layer_token_embd.weight";
 /// An optional F32 scalar every row is multiplied by (llama.cpp reads it from
 /// any split).
 const TABLE_SCALE: &str = "per_layer_token_embd.scale";
@@ -72,6 +72,9 @@ enum TableFormat {
     /// 32 values: f16 scale, 16 bytes of codes into `KVALUES`; byte `j`
     /// holds values `j` (low nibble) and `j + 16` (high).
     Iq4Nl,
+    /// 32 values: f16 scale, f16 minimum, 16 bytes of nibbles in IQ4_NL's
+    /// order (AtomicChat's single-file Qwen4 GGUFs).
+    Q4_1,
     /// 32 values: f16 scale, f16 minimum, 32 high bits, 16 bytes of low
     /// nibbles in IQ4_NL's order.
     Q5_1,
@@ -84,6 +87,7 @@ impl TableFormat {
     fn from_type(t: u32) -> Option<Self> {
         match t {
             20 => Some(Self::Iq4Nl),
+            3 => Some(Self::Q4_1),
             7 => Some(Self::Q5_1),
             8 => Some(Self::Q8_0),
             30 => Some(Self::Bf16),
@@ -94,6 +98,7 @@ impl TableFormat {
     fn block(self) -> (usize, usize) {
         match self {
             Self::Iq4Nl => (32, 18),
+            Self::Q4_1 => (32, 20),
             Self::Q5_1 => (32, 24),
             Self::Q8_0 => (32, 34),
             Self::Bf16 => (1, 2),
@@ -109,6 +114,13 @@ impl TableFormat {
                     for (j, &q) in b[2..].iter().enumerate() {
                         v[j] = d * KVALUES[(q & 15) as usize];
                         v[j + 16] = d * KVALUES[(q >> 4) as usize];
+                    }
+                }
+                Self::Q4_1 => {
+                    let (d, m) = (f16(b), f16(&b[2..]));
+                    for (j, &q) in b[4..].iter().enumerate() {
+                        v[j] = d * (q & 15) as f32 + m;
+                        v[j + 16] = d * (q >> 4) as f32 + m;
                     }
                 }
                 Self::Q5_1 => {
@@ -168,7 +180,7 @@ impl PleTable {
             };
             let format = TableFormat::from_type(info.type_id).ok_or_else(|| {
                 bad(format!(
-                    "type {} is not one of IQ4_NL, Q5_1, Q8_0 or BF16",
+                    "type {} is not one of IQ4_NL, Q4_1, Q5_1, Q8_0 or BF16",
                     info.type_id
                 ))
             })?;
@@ -354,6 +366,15 @@ mod tests {
         assert_eq!(out[1], 2. * 1. - 1.);
         assert_eq!(out[16], 2. * 15. - 1.);
         assert_eq!(out[17], 2. * (14. + 16.) - 1.);
+        // Q4_1: d = 2, m = -1; byte j holds j (low) and j + 16 (high).
+        let mut q4 = h(2.).to_vec();
+        q4.extend(h(-1.));
+        q4.extend((0..16).map(|j| (j as u8) | (((15 - j) as u8) << 4)));
+        TableFormat::Q4_1.decode(&q4, &mut out);
+        assert_eq!(out[0], -1.);
+        assert_eq!(out[15], 2. * 15. - 1.);
+        assert_eq!(out[16], 2. * 15. - 1.);
+        assert_eq!(out[31], -1.);
         // IQ4_NL: byte j holds j (low) and j + 16 (high).
         let mut iq = h(1.).to_vec();
         iq.extend((0..16).map(|j| (j as u8) | (((15 - j) as u8) << 4)));

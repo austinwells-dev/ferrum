@@ -224,7 +224,7 @@ ferrum-cli --model tiel.gguf \
 | Flag | Meaning |
 |---|---|
 | `--draft mtp\|lookup\|DIR\|FILE` | Drafter to use (off by default): the MTP head, prompt lookup, a checkpoint directory or its Hugging Face cache entry, or a DFlash GGUF |
-| `--draft-max N` | Most tokens drafted per step, and the depth of draft trees (default: 3 for MTP and lookup, 2 for MTP on MoE targets, 7 for MTP with `--draft-tree`, the trained block size for dense targets, 2 for MoE targets) |
+| `--draft-max N` | Most tokens drafted per step, and the depth of draft trees (default: 3 for MTP and lookup, 2 for MTP on MoE targets including Qwen4, 7 for MTP with `--draft-tree`, the trained block size for dense targets, 2 for MoE targets) |
 | `--draft-tree N\|auto` | Draft trees of up to N guesses (1–31; 15 recommended) per step, instead of chains. `auto`: KFlash's budget picks each cycle's guesses (up to 31), learning the drafter's calibration and the check's cost as it runs (kept in `~/.cache/ferrum/kflash`); for DFlash2 it also defaults `--draft-block 16` and `--draft-vocab 98304` |
 | `--draft-block N` | DFlash/DFlash2: draft N rows per pass (N−1 guesses deep), wider than the drafter's trained block |
 | `--draft-vocab N` | Draft among the first N token ids only (the check still uses the full vocabulary) |

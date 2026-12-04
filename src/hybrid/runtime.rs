@@ -214,8 +214,9 @@ impl SpecOptions {
                     TreeSearch::Siblings => 5,
                 },
                 // On MoE targets each draft routes to its own experts: 2 beats 3
-                // (docs/measurements/mtp-moe).
-                (DraftSource::Mtp, Variant::Moe) => 2,
+                // (docs/measurements/mtp-moe; Qwen4: 48.0 against 41.9 tok/s,
+                // docs/measurements/qwen4/mtp-2026-12-04.txt).
+                (DraftSource::Mtp, Variant::Moe | Variant::Qwen4Exp) => 2,
                 (DraftSource::Mtp, _) => 3,
                 (DraftSource::Lookup, _) => LOOKUP_DRAFTS,
                 // Qwen3.8 streams its experts: DFlash2 there is 1.40x at 2,
