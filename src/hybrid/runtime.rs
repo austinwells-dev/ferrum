@@ -610,6 +610,12 @@ impl Runtime {
                 let file = GgufFile::open(path)?;
                 let mut config = HybridConfig::from_gguf(&file)?;
                 config.kv_cache = options.kv_cache;
+                super::plan::choose_streaming(
+                    &file,
+                    &mut config,
+                    device.recommended_max_working_set() as usize,
+                    options,
+                );
                 options.draft = spec.memory(
                     Some(&file),
                     &config,

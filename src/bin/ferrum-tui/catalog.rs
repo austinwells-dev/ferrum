@@ -653,6 +653,7 @@ pub fn check(path: &Path) -> Checked {
     let pre_ok = match arch.as_str() {
         "flint" | "spark2_5" | "inkling2" => pre.as_deref() == Some(arch.as_str()),
         "lfm3" => pre.as_deref() == Some("lfm2"),
+        "qwen4exp" => matches!(pre.as_deref(), Some("qwen35" | "qwen4")),
         _ => pre.as_deref() == Some("qwen35"),
     };
     if text("tokenizer.ggml.model").as_deref() != Some("gpt2") || !pre_ok {

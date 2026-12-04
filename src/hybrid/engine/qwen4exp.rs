@@ -144,6 +144,9 @@ impl HybridModel {
             }
             _ => None,
         };
+        if let Some(emb) = &emb {
+            self.dump_named(d, "ple_embd", emb)?;
+        }
         for (i, layer) in self.weights.layers.iter().enumerate() {
             let pair = layer
                 .hc
@@ -155,10 +158,15 @@ impl HybridModel {
                     _ => None,
                 };
                 self.ple_add(d, hs, p, state, emb, &res, m, tape)?;
+                self.dump(d, "ple_gated_value", i, &rows(&hs.gated, 0, m, wide)?)?;
             }
-            self.hc_mix(d, hs, &pair[0], &res, xn, m)?;
+            self.hc_mix(d, hs, &pair[0], &res, xn, m, Some(i))?;
+            self.dump(d, "hc_mixed", i, &rows(xn, 0, m, h)?)?;
             match &layer.mixer {
-                Mixer::Attention(a) => self.attention(d, s, a, state, i, xn, mix, m, pos, rope)?,
+                Mixer::Attention(a) => {
+                    self.attention(d, s, a, state, i, xn, mix, m, pos, rope)?;
+                    self.dump(d, "attn_output", i, &rows(mix, 0, m, h)?)?;
+                }
                 Mixer::Delta(w) => {
                     let tape = match (verify, spec) {
                         (true, Some(sp)) => {
@@ -167,7 +175,8 @@ impl HybridModel {
                         }
                         _ => None,
                     };
-                    self.delta(d, s, w, state, i, xn, mix, m, tape, None)?
+                    self.delta(d, s, w, state, i, xn, mix, m, tape, None)?;
+                    self.dump(d, "linear_attn_out", i, &rows(mix, 0, m, h)?)?;
                 }
                 Mixer::ShortConv(_) => {
                     return Err(Error::Config(
@@ -176,13 +185,17 @@ impl HybridModel {
                 }
             }
             self.hc_write(d, hs, mix, &res, m)?;
-            self.hc_mix(d, hs, &pair[1], &res, xn, m)?;
+            self.dump(d, "hc_combine", i, &res)?;
+            self.hc_mix(d, hs, &pair[1], &res, xn, m, Some(i))?;
+            self.dump(d, "hc_mixed", i, &rows(xn, 0, m, h)?)?;
             match &layer.ffn {
                 Ffn::Moe(f) => self.moe_ffn(d, s, f, Some(i), xn, mix, m)?,
                 Ffn::Dense(f) => self.dense_ffn(d, s, f, xn, mix, m)?,
             }
+            self.dump(d, "ffn_out", i, &rows(mix, 0, m, h)?)?;
             self.hc_write(d, hs, mix, &res, m)?;
-            self.dump(d, "l_out", i, &res)?;
+            self.dump(d, "hc_combine", i, &res)?;
+            self.dump(d, "l_last", i, &res)?;
             // Drafters read the mean of the streams a layer leaves.
             if let Some(sp) = spec
                 && let Some(features) = &sp.features
@@ -202,7 +215,8 @@ impl HybridModel {
             }
         }
         let head = self.weights.hc_head.as_ref().expect("head mixer");
-        self.hc_mix(d, hs, head, &res, xn, m)?;
+        self.hc_mix(d, hs, head, &res, xn, m, None)?;
+        self.dump_named(d, "result_norm", &rows(xn, 0, m, h)?)?;
         if let Some(hidden) = spec.and_then(|sp| sp.hidden.as_ref()) {
             self.capture(d, xn, hidden, 0, m)?;
         }
@@ -215,6 +229,8 @@ impl HybridModel {
     }
 
     /// `out = mix(res, w)`; `hs.inject` takes the write weights when `w` has them.
+    /// `layer` names the dumps (`None`: the head's mix).
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix(
         &self,
         d: &MetalDevice,
@@ -223,11 +239,16 @@ impl HybridModel {
         res: &Tensor,
         out: &Tensor,
         m: usize,
+        layer: Option<usize>,
     ) -> Result<()> {
         let c = &self.config;
         let q = c.qwen4exp.as_ref().expect("hyper-connection geometry");
         let (h, streams) = (c.hidden, q.hc_streams);
         let wide = streams * h;
+        let name = |n: &str| match layer {
+            Some(l) => format!("{n}-{l}"),
+            None => n.to_string(),
+        };
         let xn = rows(&hs.xn, 0, m, wide)?;
         let lo = rows(&hs.lo, 0, m, q.hc_low_rank)?;
         let gate = rows(&hs.gate, 0, m, wide)?;
@@ -245,6 +266,7 @@ impl HybridModel {
             [256, 1, 1],
             0,
         )?;
+        self.dump_named(d, &name("hc_norm"), &xn)?;
         Self::project(d, &w.down, &xn, m, &lo)?;
         let n = m * q.hc_low_rank;
         d.dispatch_hybrid(
@@ -257,6 +279,7 @@ impl HybridModel {
             0,
         )?;
         Self::project(d, &w.up, &lo, m, &gate)?;
+        self.dump_named(d, &name("hc_gate"), &gate)?;
         d.dispatch_hybrid(
             "h_hc_mix",
             &[xn.binding(), gate.binding()],
@@ -267,7 +290,9 @@ impl HybridModel {
             0,
         )?;
         if let Some(inject) = &w.inject {
-            Self::project(d, inject, &xn, m, &rows(&hs.inject, 0, m, streams)?)?;
+            let out = rows(&hs.inject, 0, m, streams)?;
+            Self::project(d, inject, &xn, m, &out)?;
+            self.dump_named(d, &name("hc_inject"), &out)?;
         }
         Ok(())
     }

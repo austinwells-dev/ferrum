@@ -3461,17 +3461,39 @@ impl HybridModel {
         Self::project(d, &f.down, &act, m, out)
     }
 
-    /// Debug aid (`FERRUM_HYBRID_DUMP=1`): complete queued work and print the
-    /// sum of `t`, named like llama.cpp's eval-callback tensors.
+    /// Debug aid: with `FERRUM_HYBRID_DUMP=1`, complete queued work and print
+    /// the sum of `t`; with `FERRUM_HYBRID_DUMP_DIR=DIR`, write it whole as
+    /// F32 under llama.cpp's eval-callback name (`tools/llama_dump`), for
+    /// `examples/hybrid_layer_check.rs` to compare.
     fn dump(&self, d: &MetalDevice, name: &str, layer: usize, t: &Tensor) -> Result<()> {
-        if flags().dump {
-            d.synchronize()?;
-            let values = t.to_f32();
+        self.dump_named(d, &format!("{name}-{layer}"), t)
+    }
+
+    /// `dump` under a whole name (llama.cpp's names for tensors of no layer
+    /// have no suffix: `result_norm`, `ple_embd`).
+    fn dump_named(&self, d: &MetalDevice, name: &str, t: &Tensor) -> Result<()> {
+        let f = flags();
+        if !f.dump && f.dump_dir.is_none() {
+            return Ok(());
+        }
+        d.synchronize()?;
+        let values = t.to_f32();
+        if f.dump {
             let sum: f64 = values.iter().map(|&v| v as f64).sum();
             eprintln!(
-                "dump {name}-{layer}: sum {sum:.6} first {:?}",
+                "dump {name}: sum {sum:.6} first {:?}",
                 &values[..values.len().min(4)]
             );
+        }
+        if let Some(dir) = &f.dump_dir {
+            let width = t
+                .shape()
+                .dimensions()
+                .last()
+                .copied()
+                .unwrap_or(values.len())
+                .max(1);
+            dump_to_dir(dir, name, width, &values)?;
         }
         Ok(())
     }
@@ -3773,12 +3795,14 @@ fn mlx_tables(d: &MetalDevice, halves: usize, sums: usize) -> Result<(Tensor, Te
 /// - `FERRUM_HYBRID_REFERENCE_ATTENTION=1`: scalar online-softmax attention.
 /// - `FERRUM_HYBRID_SIMD_ATTENTION=1`: simdgroup-matrix attention everywhere.
 /// - `FERRUM_HYBRID_DUMP=1`: print sums of intermediate tensors.
+/// - `FERRUM_HYBRID_DUMP_DIR=DIR`: write them whole (`dump_to_dir`).
 struct Flags {
     exact: bool,
     reference_attention: bool,
     simd_attention: bool,
     legacy_attention: bool,
     dump: bool,
+    dump_dir: Option<std::path::PathBuf>,
 }
 
 fn flags() -> &'static Flags {
@@ -3792,8 +3816,47 @@ fn flags() -> &'static Flags {
             // Pre-verify-kernel routing for 2..15 query tokens (F16 only).
             legacy_attention: on("FERRUM_HYBRID_LEGACY_ATTENTION"),
             dump: on("FERRUM_HYBRID_DUMP"),
+            dump_dir: std::env::var_os("FERRUM_HYBRID_DUMP_DIR").map(Into::into),
         }
     })
+}
+
+/// Append `values` (rows of `width`) as `DIR/NAME.f32` and a line of
+/// `DIR/index.tsv` in `tools/llama_dump`'s format. A name written twice in
+/// one process gets `#1`, `#2`, ... as llama.cpp's dumper does.
+fn dump_to_dir(dir: &std::path::Path, name: &str, width: usize, values: &[f32]) -> Result<()> {
+    use std::io::Write;
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
+        std::sync::Mutex::new(None);
+    let io = |e: std::io::Error| Error::Config(format!("dump to {}: {e}", dir.display()));
+    let name = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let k = seen
+            .get_or_insert_with(Default::default)
+            .entry(name.to_string())
+            .or_default();
+        let named = match *k {
+            0 => name.to_string(),
+            n => format!("{name}#{n}"),
+        };
+        *k += 1;
+        named
+    };
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let file = format!("{}.f32", name.replace(['/', '#', ' '], "_"));
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.join(&file), bytes).map_err(io)?;
+    let mut index = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("index.tsv"))
+        .map_err(io)?;
+    writeln!(
+        index,
+        "{file}\t{name}\t{width}\t{}\t1\t1",
+        values.len() / width
+    )
+    .map_err(io)
 }
 
 fn exact_math() -> bool {

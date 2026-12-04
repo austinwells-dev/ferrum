@@ -728,6 +728,19 @@ impl Loader<'_> {
     fn hc(&mut self, prefix: &str, c: &HybridConfig, inject: bool) -> Result<HcWeights> {
         let q = c.qwen4exp.as_ref().expect("qwen4exp geometry");
         let wide = q.hc_streams * c.hidden;
+        // Qwen4 stores `down` and `inject` as one matrix: the down rows, then
+        // the inject rows (llama.cpp's `hc_*_down_inject`).
+        let fused = format!("{prefix}_down_inject.weight");
+        if inject && self.file.tensors().contains_key(&fused) {
+            let mut parts = self.split(&fused, &[q.hc_low_rank, q.hc_streams], wide)?;
+            let inject = parts.pop().expect("two parts");
+            return Ok(HcWeights {
+                norm: self.vector(&format!("{prefix}_norm.weight"), wide)?,
+                down: parts.pop().expect("two parts"),
+                up: self.hc_matrix(&format!("{prefix}_up.weight"), wide, q.hc_low_rank)?,
+                inject: Some(inject),
+            });
+        }
         Ok(HcWeights {
             norm: self.vector(&format!("{prefix}_norm.weight"), wide)?,
             down: self.hc_matrix(&format!("{prefix}_down.weight"), q.hc_low_rank, wide)?,
@@ -990,10 +1003,8 @@ fn load_weights(
         return load_inkling(device, file, c);
     }
     let qwen4exp = c.variant == Variant::Qwen4Exp;
-    if qwen4exp && (stream.is_none() || !head) {
-        return Err(Error::Config(
-            "qwen4exp (Qwen3.8-Flash-Next) runs only with its experts streamed".into(),
-        ));
+    if qwen4exp && !head {
+        return Err(Error::Config("qwen4exp loads only with its head".into()));
     }
     let mut l = Loader {
         device,
@@ -1136,11 +1147,40 @@ fn load_weights(
             })
         } else {
             let v_heads = c.ssm_v_heads;
+            // Qwen4 fuses qkv with the output gate z, and beta with alpha:
+            // one matrix each, rows in that order.
+            let (qkv, z) = match l.file.tensors().contains_key(&n("attn_qkv_gate.weight")) {
+                true => {
+                    let mut p = l.split(
+                        &n("attn_qkv_gate.weight"),
+                        &[c.conv_channels(), c.ssm_value_dim()],
+                        c.hidden,
+                    )?;
+                    let z = p.pop().expect("two parts");
+                    (p.pop().expect("two parts"), z)
+                }
+                false => (
+                    l.matrix(&n("attn_qkv.weight"), c.conv_channels(), c.hidden)?,
+                    l.matrix(&n("attn_gate.weight"), c.ssm_value_dim(), c.hidden)?,
+                ),
+            };
+            let (beta, alpha) = match l.file.tensors().contains_key(&n("ssm_beta_alpha.weight")) {
+                true => {
+                    let mut p =
+                        l.split(&n("ssm_beta_alpha.weight"), &[v_heads, v_heads], c.hidden)?;
+                    let alpha = p.pop().expect("two parts");
+                    (p.pop().expect("two parts"), alpha)
+                }
+                false => (
+                    l.matrix(&n("ssm_beta.weight"), v_heads, c.hidden)?,
+                    l.matrix(&n("ssm_alpha.weight"), v_heads, c.hidden)?,
+                ),
+            };
             Mixer::Delta(DeltaWeights {
-                qkv: l.matrix(&n("attn_qkv.weight"), c.conv_channels(), c.hidden)?,
-                z: l.matrix(&n("attn_gate.weight"), c.ssm_value_dim(), c.hidden)?,
-                alpha: l.matrix(&n("ssm_alpha.weight"), v_heads, c.hidden)?,
-                beta: l.matrix(&n("ssm_beta.weight"), v_heads, c.hidden)?,
+                qkv,
+                z,
+                alpha,
+                beta,
                 out: l.matrix(&n("ssm_out.weight"), c.hidden, c.ssm_value_dim())?,
                 conv: l.vector(&n("ssm_conv1d.weight"), c.conv_channels() * c.conv_kernel)?,
                 a: l.vector(&n("ssm_a"), v_heads)?,

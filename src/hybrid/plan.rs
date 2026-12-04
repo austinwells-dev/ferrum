@@ -196,6 +196,48 @@ pub fn model_chunk(c: &HybridConfig, chunk: usize) -> usize {
     }
 }
 
+/// Context a model must fit with its experts resident to be loaded that way
+/// rather than streamed (or the requested context, when smaller).
+pub const RESIDENT_MIN_CONTEXT: usize = 32768;
+
+/// Decide whether a qwen4exp model streams its routed experts: not when the
+/// whole model fits the budget with `RESIDENT_MIN_CONTEXT` positions (Qwen4
+/// 35B-A3B at 4 bits and under on a 32 GB Mac), else yes (Qwen3.8-Flash-Next).
+/// `FERRUM_STREAM_EXPERTS=1` or `=0` forces it either way.
+pub fn choose_streaming(
+    file: &GgufFile,
+    c: &mut HybridConfig,
+    recommended_working_set: usize,
+    options: PlanOptions,
+) {
+    if c.variant != super::config::Variant::Qwen4Exp {
+        return;
+    }
+    match std::env::var("FERRUM_STREAM_EXPERTS").as_deref() {
+        Ok("1") => c.stream_experts = true,
+        Ok("0") => c.stream_experts = false,
+        _ => {
+            c.stream_experts = false;
+            let wanted = options
+                .context
+                .unwrap_or(RESIDENT_MIN_CONTEXT)
+                .min(RESIDENT_MIN_CONTEXT)
+                .min(c.trained_context);
+            let fits = plan(
+                file,
+                c,
+                recommended_working_set,
+                PlanOptions {
+                    context: None,
+                    ..options
+                },
+            )
+            .is_ok_and(|p| p.max_context >= wanted);
+            c.stream_experts = !fits;
+        }
+    }
+}
+
 /// Default context of a model whose experts stream: past it, context takes
 /// memory the expert arena would use to save SSD reads.
 pub const STREAMED_CONTEXT: usize = 32768;

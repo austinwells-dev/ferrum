@@ -314,6 +314,7 @@ pub fn config(dir: &Path) -> Result<HybridConfig> {
         inkling: None,
         trained_context: u("max_position_embeddings")?,
         kv_cache: KvCache::F16,
+        stream_experts: false,
     };
     config.validate()?;
     Ok(config)

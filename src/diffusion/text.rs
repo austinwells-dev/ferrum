@@ -69,6 +69,7 @@ fn hybrid_config(cfg: &TextConfig) -> Result<HybridConfig> {
         inkling: None,
         trained_context: cfg.context,
         kv_cache: KvCache::F16,
+        stream_experts: false,
     };
     config.validate()?;
     Ok(config)

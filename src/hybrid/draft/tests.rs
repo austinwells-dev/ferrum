@@ -417,6 +417,7 @@ fn target() -> HybridConfig {
         inkling: None,
         trained_context: 4096,
         kv_cache: KvCache::F16,
+        stream_experts: false,
     }
 }
 

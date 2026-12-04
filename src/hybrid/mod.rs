@@ -21,6 +21,7 @@ mod inkling_tests;
 #[cfg(test)]
 mod iq_tests;
 pub mod kflash;
+pub mod layer_check;
 pub mod lookup;
 pub mod mlx;
 #[cfg(test)]
@@ -128,6 +129,12 @@ pub fn load_with(
     let mut file = GgufFile::open(path.as_ref())?;
     let mut config = HybridConfig::from_gguf(&file)?;
     config.kv_cache = options.kv_cache;
+    plan::choose_streaming(
+        &file,
+        &mut config,
+        device.recommended_max_working_set() as usize,
+        options,
+    );
     let mut options = options;
     options.chunk = plan::model_chunk(&config, options.chunk);
     let mut plan = plan::plan(
@@ -162,7 +169,15 @@ pub fn load_with(
         };
         weights::load_streamed(device, &mut file, &config, experts, table)?
     } else {
-        weights::load(device, &mut file, &config)?
+        let mut weights = weights::load(device, &mut file, &config)?;
+        if config
+            .qwen4exp
+            .as_ref()
+            .is_some_and(|q| !q.ple.layers.is_empty())
+        {
+            weights.ple_table = Some(ple::PleTable::open(path.as_ref(), &config)?);
+        }
+        weights
     };
     let model = HybridModel::new(device, config, weights, options.chunk, options.logit_rows)?;
     Ok(LoadedHybrid {
@@ -178,10 +193,10 @@ pub fn load_with(
 }
 
 /// Whether `c`'s routed experts stay in the file and stream into an arena:
-/// always for qwen4exp (larger than any Mac it targets), and for any MoE
-/// model under `FERRUM_STREAM_EXPERTS=1` (to compare against it resident).
+/// for qwen4exp when they don't fit (`plan::choose_streaming`), and for any
+/// MoE model under `FERRUM_STREAM_EXPERTS=1` (to compare against it resident).
 pub fn streams_experts(c: &HybridConfig) -> bool {
-    c.variant == config::Variant::Qwen4Exp
+    c.stream_experts
         || (c.moe.is_some()
             && c.variant != config::Variant::Inkling
             && std::env::var("FERRUM_STREAM_EXPERTS").is_ok_and(|v| v == "1"))
@@ -303,13 +318,16 @@ fn tokenizer(file: &GgufFile, vocab: usize) -> Result<(Tokenizer, Vec<u32>)> {
     let pre = text("tokenizer.ggml.pre")?;
     let (patterns, nfc, ignore_merges): (&[&str], bool, bool) = match pre {
         "qwen35" => (&[QWEN35_PATTERN], true, false),
+        // Qwen4: the Qwen3.5 split, but tiktoken-encoded: a pre-token that is
+        // one vocab entry is kept whole (llama.cpp, #33626).
+        "qwen4" => (&[QWEN35_PATTERN], true, true),
         "flint" => (&FLINT_PATTERNS, false, false),
         "spark2_5" => (&SPARK_PATTERNS, false, false),
         "lfm2" => (&[LFM2_PATTERN], false, true),
         "inkling2" => (&[INKLING2_PATTERN], false, false),
         other => {
             return Err(Error::Tokenizer(format!(
-                "hybrid GGUF pre-tokenizer {other:?} is not supported (qwen35, flint, spark2_5, lfm2, inkling2)"
+                "hybrid GGUF pre-tokenizer {other:?} is not supported (qwen35, qwen4, flint, spark2_5, lfm2, inkling2)"
             )));
         }
     };
