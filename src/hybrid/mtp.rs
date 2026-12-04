@@ -14,7 +14,8 @@
 use super::{
     draft::TreeSearch,
     engine::{
-        HybridModel, Params, RopePlan, Scratch, SpecGeometry, gather_rows, page, tree_plan_rows,
+        HybridModel, Params, RopePlan, Scratch, SpecGeometry, gather_rows, mtp_width, page,
+        tree_plan_rows,
     },
     speculative::{DraftTree, Drafter, chain_with_siblings, log_softmax},
     weights::{Ffn, MtpWeights, load_mtp},
@@ -56,6 +57,8 @@ pub struct Mtp {
     saved: Vec<(usize, Vec<f32>)>,
     /// Draft LM head: a prefix of the target's (see `DraftOptions::vocab`).
     head: super::weights::Matrix,
+    /// Width of a hidden-state row (`mtp_width`).
+    hw: usize,
 }
 
 /// Bytes an `Mtp` for `capacity` positions and draft trees of `tree` nodes
@@ -68,18 +71,19 @@ pub fn mtp_state_bytes(
     tree: usize,
 ) -> usize {
     let rows = chunk + 1;
+    let hw = mtp_width(c);
     let kv = page(
         (capacity + max_drafts.max(tree) + 1).next_multiple_of(32)
             * c.kv_cache.row_bytes(c.kv_heads * c.head_dim),
     );
     2 * kv
-        + page(rows * c.hidden * 4)
-        + page(rows * 2 * c.hidden * 4)
-        + 2 * page(c.hidden * 4)
+        + page(rows * hw * 4)
+        + page(rows * 2 * hw * 4)
+        + 2 * page(hw * 4)
         + page(max_drafts * 4)
         + page(c.vocab * 4)
         + page(max_drafts.max(TREE_WAVE) * c.vocab.div_ceil(1024) * 64 * 4)
-        + page((tree + 1) * c.hidden * 4)
+        + page((tree + 1) * hw * 4)
         + page(TREE_WAVE * c.vocab * 4)
 }
 
@@ -136,6 +140,7 @@ impl Mtp {
         let ahead = max_drafts.max(tree);
         let kv_rows = (capacity + ahead + 1).next_multiple_of(32);
         let kv_width = c.kv_heads * c.head_dim;
+        let hw = mtp_width(c);
         let f = |dims: &[usize]| Tensor::zeros_resident(d, dims, DType::F32);
         Ok(Self {
             weights,
@@ -145,19 +150,20 @@ impl Mtp {
             max_drafts,
             len: 0,
             staged: Vec::new(),
-            h_in: f(&[rows, c.hidden])?,
-            cat: f(&[rows, 2 * c.hidden])?,
-            prev_h: f(&[1, c.hidden])?,
-            h_out: f(&[1, c.hidden])?,
+            h_in: f(&[rows, hw])?,
+            cat: f(&[rows, 2 * hw])?,
+            prev_h: f(&[1, hw])?,
+            h_out: f(&[1, hw])?,
             drafts: f(&[max_drafts])?,
             logits: f(&[1, head_rows])?,
             candidates: f(&[max_drafts.max(TREE_WAVE), head_rows.div_ceil(1024) * 64])?,
             tree_slots: tree + 1,
-            node_h: f(&[tree + 1, c.hidden])?,
+            node_h: f(&[tree + 1, hw])?,
             wave_logits: f(&[if tree > 0 { TREE_WAVE } else { 1 }, head_rows])?,
             search,
             saved: Vec::new(),
             head: target.weights.output.prefix_rows(head_rows),
+            hw,
         })
     }
 
@@ -212,9 +218,9 @@ impl Mtp {
         out: Option<(&Tensor, &Tensor)>,
         top: Option<&Tensor>,
     ) -> Result<()> {
-        let hd = t.config.hidden;
+        let (hd, hw) = (t.config.hidden, self.hw);
         let s = t.scratch.borrow();
-        let xn = self.block(d, t, &s, ids, h, pos, m, &Default::default())?;
+        let (xn, next) = self.block(d, t, &s, ids, h, pos, m, &Default::default())?;
         if let Some((token, h_out)) = out {
             let last = xn.view((m - 1) * hd, [1, hd])?;
             HybridModel::project(d, &self.head, &last, 1, &self.logits)?;
@@ -230,7 +236,7 @@ impl Mtp {
             if let Some(top) = top {
                 self.top_blocks(d, &self.logits, top, 1)?;
             }
-            copy_rows(d, &last, h_out, 1, hd)?;
+            copy_rows(d, &next.view((m - 1) * hw, [1, hw])?, h_out, 1, hw)?;
         }
         Ok(())
     }
@@ -252,13 +258,13 @@ impl Mtp {
         rope: &RopePlan,
         slot: usize,
     ) -> Result<()> {
-        let hd = t.config.hidden;
+        let hw = self.hw;
         let s = t.scratch.borrow();
-        let xn = self.block(d, t, &s, ids, h, pos, m, rope)?;
+        let (xn, next) = self.block(d, t, &s, ids, h, pos, m, rope)?;
         let logits = self.wave_logits.view(0, [m, self.head.rows])?;
         HybridModel::project(d, &self.head, &xn, m, &logits)?;
         self.top_blocks(d, &logits, &self.candidates, m)?;
-        copy_rows(d, &xn, &self.node_h.view(slot * hd, [m, hd])?, m, hd)
+        copy_rows(d, &next, &self.node_h.view(slot * hw, [m, hw])?, m, hw)
     }
 
     /// The top 32 logits of every 1,024-token block of `rows` logit rows.
@@ -281,7 +287,9 @@ impl Mtp {
     }
 
     /// The block (embedding, hidden-state mix, attention against the MTP
-    /// cache, FFN, head norm) over `m` rows; returns the head-normed rows.
+    /// cache, FFN, head norm) over `m` rows; returns the head-normed rows and
+    /// the hidden-state rows the next step reads (the same rows, or with
+    /// hyper-connections the residual).
     #[allow(clippy::too_many_arguments)]
     fn block(
         &self,
@@ -293,10 +301,16 @@ impl Mtp {
         pos: usize,
         m: usize,
         rope: &RopePlan,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Tensor)> {
         let c = &t.config;
         let hd = c.hidden;
         let w = &self.weights;
+        if w.hc.is_some() {
+            return t.mtp_hc_block(d, s, w, ids, h, &self.cat, &self.k, &self.v, pos, m, rope);
+        }
+        let norm = |n: &Option<Tensor>| n.clone().expect("a Qwen3.5 MTP block has its norms");
+        let (attn_norm, post_norm, head_norm) =
+            (norm(&w.attn_norm), norm(&w.post_norm), norm(&w.head_norm));
         let rows = |x: &Tensor, n: usize, width: usize| x.view(0, [n, width]);
         let x0 = rows(&s.x[0], m, hd)?;
         let x1 = rows(&s.x[1], m, hd)?;
@@ -309,7 +323,7 @@ impl Mtp {
         t.rmsnorm(d, h, &w.hnorm, &xn, m)?;
         t.capture(d, &xn, &self.cat, 1, m)?;
         HybridModel::project(d, &w.eh_proj, &cat, m, &x1)?;
-        t.rmsnorm(d, &x1, &w.attn_norm, &xn, m)?;
+        t.rmsnorm(d, &x1, &attn_norm, &xn, m)?;
         t.attention_with(
             d,
             s,
@@ -325,13 +339,13 @@ impl Mtp {
             rope,
             false,
         )?;
-        t.add_rmsnorm(d, &x1, &mix, &w.post_norm, &x0, &xn, m)?;
+        t.add_rmsnorm(d, &x1, &mix, &post_norm, &x0, &xn, m)?;
         match &w.ffn {
             Ffn::Dense(f) => t.dense_ffn(d, s, f, &xn, &mix, m)?,
             Ffn::Moe(f) => t.moe_ffn(d, s, f, None, &xn, &mix, m)?,
         }
-        t.add_rmsnorm(d, &x0, &mix, &w.head_norm, &x1, &xn, m)?;
-        Ok(xn)
+        t.add_rmsnorm(d, &x0, &mix, &head_norm, &x1, &xn, m)?;
+        Ok((xn.clone(), xn))
     }
 
     /// Draft up to `max` tokens after `anchor` at `pos` (the target's length)
@@ -359,7 +373,7 @@ impl Mtp {
         if pos + max > self.capacity {
             return Ok(Default::default());
         }
-        let hd = t.config.hidden;
+        let hd = self.hw;
         if self.staged.len() + 1 > t.chunk() {
             self.flush(d, t)?;
         }
@@ -460,7 +474,7 @@ impl Mtp {
                 self.len + self.staged.len()
             )));
         }
-        let hd = t.config.hidden;
+        let hd = self.hw;
         if self.staged.len() + 1 > t.chunk() {
             self.flush(d, t)?;
         }
@@ -580,7 +594,7 @@ impl Mtp {
             d,
             t,
             &ids,
-            &self.h_in.view(0, [m, t.config.hidden])?,
+            &self.h_in.view(0, [m, self.hw])?,
             self.len,
             m,
             None,
@@ -651,7 +665,7 @@ impl Drafter for Mtp {
                 self.len + self.staged.len()
             )));
         }
-        let hd = t.config.hidden;
+        let hd = self.hw;
         let r = tokens.len();
         // A run shares the target's scratch, so it covers at most one chunk.
         if self.staged.len() + r > t.chunk() {
@@ -716,20 +730,15 @@ impl Drafter for Mtp {
         ))
     }
 
-    fn adopt(&mut self, d: &MetalDevice, t: &HybridModel, tokens: &[u32]) -> Result<()> {
+    fn adopt(&mut self, d: &MetalDevice, _t: &HybridModel, tokens: &[u32]) -> Result<()> {
         // Its own K/V rows and the last hidden state are unknown, so the
         // first drafts after a load are weak.
         self.staged.clear();
         self.saved.clear();
         self.len = tokens.len();
-        let src = Tensor::from_f32(
-            d,
-            [1, t.config.hidden],
-            DType::F32,
-            &vec![0.; t.config.hidden],
-        )?;
+        let src = Tensor::from_f32(d, [1, self.hw], DType::F32, &vec![0.; self.hw])?;
         let e = d.execution_with_shared_encoder(true)?;
-        copy_rows(d, &src, &self.prev_h, 1, t.config.hidden)?;
+        copy_rows(d, &src, &self.prev_h, 1, self.hw)?;
         e.finish()
     }
 
@@ -750,12 +759,12 @@ impl Drafter for Mtp {
             .iter()
             .find(|(p, _)| *p == len)
             .map(|(_, h)| h.clone());
-        let h = saved.unwrap_or_else(|| vec![0.; t.config.hidden]);
+        let h = saved.unwrap_or_else(|| vec![0.; self.hw]);
         // The hidden state at len-1 is only known at snapshot positions; a
         // zero state degrades the next draft but never correctness.
-        let src = Tensor::from_f32(d, [1, t.config.hidden], DType::F32, &h)?;
+        let src = Tensor::from_f32(d, [1, self.hw], DType::F32, &h)?;
         let e = d.execution_with_shared_encoder(true)?;
-        copy_rows(d, &src, &self.prev_h, 1, t.config.hidden)?;
+        copy_rows(d, &src, &self.prev_h, 1, self.hw)?;
         e.finish()?;
         self.saved.retain(|(p, _)| *p <= len);
         Ok(())

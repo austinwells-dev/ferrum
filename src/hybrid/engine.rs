@@ -804,7 +804,7 @@ pub fn spec_bytes(c: &HybridConfig, chunk: usize, g: &SpecGeometry) -> usize {
         total += f32s(capture * g.aux_layers.len() * c.hidden);
     }
     if g.final_hidden {
-        total += f32s(capture * c.hidden);
+        total += f32s(capture * mtp_width(c));
     }
     total += if c.variant == Variant::Lfm3 {
         // One B*x tape per short-conv layer. No g/beta tapes.
@@ -828,8 +828,17 @@ pub fn spec_bytes(c: &HybridConfig, chunk: usize, g: &SpecGeometry) -> usize {
 /// a K/V row (at most two bytes per element, so this overcounts).
 fn gather_width(c: &HybridConfig, g: &SpecGeometry) -> usize {
     (g.aux_layers.len() * c.hidden)
-        .max(c.hidden)
+        .max(mtp_width(c))
         .max(c.kv_heads * c.head_dim)
+}
+
+/// Width of the hidden state the target hands an MTP drafter per position:
+/// the output-normed row, or with hyper-connections the whole residual
+/// (every stream, before the head's mix).
+pub(crate) fn mtp_width(c: &HybridConfig) -> usize {
+    c.qwen4exp
+        .as_ref()
+        .map_or(c.hidden, |q| q.hc_streams * c.hidden)
 }
 
 /// Gated depthwise conv of one LFM3 short-conv layer. `tape`, when set, receives
@@ -1390,7 +1399,7 @@ impl HybridModel {
                 Some(f(&[capture, g.aux_layers.len() * c.hidden])?)
             },
             hidden: if g.final_hidden {
-                Some(f(&[capture, c.hidden])?)
+                Some(f(&[capture, mtp_width(c)])?)
             } else {
                 None
             },

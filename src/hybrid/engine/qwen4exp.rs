@@ -11,7 +11,10 @@
 //! and averages the streams; `write` adds the sublayer output to stream `s`
 //! scaled by `2 sigmoid(inject_s / streams)`.
 use super::*;
-use crate::hybrid::{ple, weights::HcWeights, weights::PleWeights};
+use crate::hybrid::{
+    ple,
+    weights::{HcWeights, MtpWeights, PleWeights},
+};
 
 pub(crate) struct HcScratch {
     res: Tensor,
@@ -61,6 +64,25 @@ impl HcScratch {
         .map(|t| page(t.byte_size()))
         .sum()
     }
+}
+
+/// `dst[0..m] = src[0..m]`, rows of `width`.
+fn copy_wide(d: &MetalDevice, src: &Tensor, dst: &Tensor, m: usize, width: usize) -> Result<()> {
+    d.dispatch_hybrid(
+        "h_copy_rows",
+        &[src.binding()],
+        &[dst.binding()],
+        &Params::default()
+            .u(m)?
+            .u(width)?
+            .u(width)?
+            .u(width)?
+            .u(0)?
+            .0,
+        [(m * width).div_ceil(256), 1, 1],
+        [256, 1, 1],
+        0,
+    )
 }
 
 /// Width of the n-gram conv input of one row (zero without hyper-connections).
@@ -251,12 +273,13 @@ impl HybridModel {
                 self.capture(d, &mean, features, column, m)?;
             }
         }
+        // MTP reads the residual before the head's mix (llama.cpp's `h_nextn`).
+        if let Some(hidden) = spec.and_then(|sp| sp.hidden.as_ref()) {
+            copy_wide(d, &res, hidden, m, wide)?;
+        }
         let head = self.weights.hc_head.as_ref().expect("head mixer");
         self.hc_mix(d, hs, head, &res, xn, m, None)?;
         self.dump_named(d, "result_norm", &rows(xn, 0, m, h)?)?;
-        if let Some(hidden) = spec.and_then(|sp| sp.hidden.as_ref()) {
-            self.capture(d, xn, hidden, 0, m)?;
-        }
         match verify {
             // `commit` appends the accepted ones.
             true => state.ple_pending = tokens.to_vec(),
@@ -461,5 +484,114 @@ pub(crate) fn ple_tape_bytes(c: &HybridConfig, rows: usize) -> usize {
     match &c.qwen4exp {
         Some(q) if !q.ple.layers.is_empty() => page(rows * q.hc_streams * c.hidden * 4),
         _ => 0,
+    }
+}
+
+impl HybridModel {
+    /// The qwen4exp MTP block over `m` rows at `pos`: token ids `ids` and
+    /// residuals `h` (`[m, streams × hidden]`, the target's or the previous
+    /// draft step's), attending to `k`/`v`. Per stream, `eh_proj` maps
+    /// `[enorm(e) ; hnorm(h_s)]` to a new residual (built in `cat`, `[m ×
+    /// streams, 2 × hidden]`); the hyper-connection mixes run attention and
+    /// the block's experts on it. Returns the head's input (`[m, hidden]`)
+    /// and the residual the next step reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mtp_hc_block(
+        &self,
+        d: &MetalDevice,
+        s: &Scratch,
+        w: &MtpWeights,
+        ids: &Tensor,
+        h: &Tensor,
+        cat: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        pos: usize,
+        m: usize,
+        rope: &RopePlan,
+    ) -> Result<(Tensor, Tensor)> {
+        let c = &self.config;
+        let q = c.qwen4exp.as_ref().expect("hyper-connection geometry");
+        let mix_w = w.hc.as_ref().expect("a hyper-connection MTP block");
+        let hs = s.hc.as_ref().expect("hyper-connection scratch");
+        let (hd, streams) = (c.hidden, q.hc_streams);
+        let wide = streams * hd;
+        let x0 = rows(&s.x[0], 0, m, hd)?;
+        let xn = rows(&s.xn, 0, m, hd)?;
+        let mix = rows(&s.mix, 0, m, hd)?;
+        let hn = rows(&hs.xn, 0, m, wide)?;
+        let res = rows(&hs.res, 0, m, wide)?;
+        Self::get_rows(d, &self.weights.embedding, ids, &x0)?;
+        self.rmsnorm(d, &x0, &w.enorm, &xn, m)?;
+        d.dispatch_hybrid(
+            "h_group_rmsnorm",
+            &[h.binding(), w.hnorm.binding()],
+            &[hn.binding()],
+            &Params::default()
+                .u(hd)?
+                .f(c.eps)
+                .u(m * streams)?
+                .u(streams)?
+                .0,
+            [m * streams, 1, 1],
+            [256, 1, 1],
+            0,
+        )?;
+        // Row (t, s) of `cat` is [e_t ; hnorm(h_t)_s].
+        let cat = rows(cat, 0, m * streams, 2 * hd)?;
+        for st in 0..streams {
+            for (src, src_stride, at) in [
+                (&xn, hd, 0),
+                (&hn.view(st * hd, [(m - 1) * wide + hd])?, wide, hd),
+            ] {
+                d.dispatch_hybrid(
+                    "h_copy_rows",
+                    &[src.binding()],
+                    &[cat.binding()],
+                    &Params::default()
+                        .u(m)?
+                        .u(hd)?
+                        .u(src_stride)?
+                        .u(streams * 2 * hd)?
+                        .u(st * 2 * hd + at)?
+                        .0,
+                    [(m * hd).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                )?;
+            }
+        }
+        Self::project(
+            d,
+            &w.eh_proj,
+            &cat,
+            m * streams,
+            &res.view(0, [m * streams, hd])?,
+        )?;
+        self.hc_mix(d, hs, &mix_w.attn, &res, &xn, m, None)?;
+        self.attention_with(
+            d,
+            s,
+            &w.attention,
+            k,
+            v,
+            0,
+            c.layers,
+            &xn,
+            &mix,
+            m,
+            pos,
+            rope,
+            false,
+        )?;
+        self.hc_write(d, hs, &mix, &res, m)?;
+        self.hc_mix(d, hs, &mix_w.ffn, &res, &xn, m, None)?;
+        match &w.ffn {
+            Ffn::Moe(f) => self.moe_ffn(d, s, f, None, &xn, &mix, m)?,
+            Ffn::Dense(f) => self.dense_ffn(d, s, f, &xn, &mix, m)?,
+        }
+        self.hc_write(d, hs, &mix, &res, m)?;
+        self.hc_mix(d, hs, &mix_w.head, &res, &xn, m, None)?;
+        Ok((xn, res))
     }
 }

@@ -1478,12 +1478,23 @@ pub fn load_inkling(
 pub struct MtpWeights {
     pub eh_proj: Matrix,
     pub enorm: Tensor,
+    /// Over the hidden state (with hyper-connections, per stream).
     pub hnorm: Tensor,
-    pub head_norm: Tensor,
-    pub attn_norm: Tensor,
-    pub post_norm: Tensor,
+    /// The Qwen3.5 block's norms; a hyper-connection block has `hc` instead.
+    pub head_norm: Option<Tensor>,
+    pub attn_norm: Option<Tensor>,
+    pub post_norm: Option<Tensor>,
+    pub hc: Option<MtpHc>,
     pub attention: AttentionWeights,
     pub ffn: Ffn,
+}
+
+/// The mixes of a qwen4exp MTP block: before attention, before the FFN,
+/// and before the LM head.
+pub struct MtpHc {
+    pub attn: HcWeights,
+    pub ffn: HcWeights,
+    pub head: HcWeights,
 }
 
 impl MtpWeights {
@@ -1494,18 +1505,18 @@ impl MtpWeights {
                 .iter()
                 .map(|m| m.byte_size())
                 .sum::<usize>()
-            + [
-                &self.enorm,
-                &self.hnorm,
-                &self.head_norm,
-                &self.attn_norm,
-                &self.post_norm,
-            ]
-            .into_iter()
-            .chain(&a.q_norm)
-            .chain(&a.k_norm)
-            .map(|t| t.byte_size())
-            .sum::<usize>()
+            + [&self.enorm, &self.hnorm]
+                .into_iter()
+                .chain(&self.head_norm)
+                .chain(&self.attn_norm)
+                .chain(&self.post_norm)
+                .chain(&a.q_norm)
+                .chain(&a.k_norm)
+                .map(|t| t.byte_size())
+                .sum::<usize>()
+            + self.hc.as_ref().map_or(0, |h| {
+                h.attn.byte_size() + h.ffn.byte_size() + h.head.byte_size()
+            })
     }
 }
 
@@ -1533,13 +1544,27 @@ pub fn load_mtp(device: &MetalDevice, file: &mut GgufFile, c: &HybridConfig) -> 
     };
     let q = c.heads * c.head_dim;
     let kv = c.kv_heads * c.head_dim;
+    // qwen4exp: the block runs on the residual streams (`MtpHc`).
+    let hc = match &c.qwen4exp {
+        Some(_) => Some(MtpHc {
+            attn: l.hc(&n("hc_attn"), c, true)?,
+            ffn: l.hc(&n("hc_ffn"), c, true)?,
+            head: l.hc(&n("nextn.hc_head"), c, false)?,
+        }),
+        None => None,
+    };
+    let plain = hc.is_none();
+    let norm = |l: &mut Loader, name: &str| -> Result<Option<Tensor>> {
+        plain.then(|| l.vector(&n(name), c.hidden)).transpose()
+    };
     Ok(MtpWeights {
         eh_proj: l.matrix(&n("nextn.eh_proj.weight"), c.hidden, 2 * c.hidden)?,
         enorm: l.vector(&n("nextn.enorm.weight"), c.hidden)?,
-        hnorm: l.vector(&n("nextn.hnorm.weight"), c.hidden)?,
-        head_norm: l.vector(&n("nextn.shared_head_norm.weight"), c.hidden)?,
-        attn_norm: l.vector(&n("attn_norm.weight"), c.hidden)?,
-        post_norm: l.vector(&n("post_attention_norm.weight"), c.hidden)?,
+        hnorm: l.vector(&n("nextn.hnorm.weight"), super::engine::mtp_width(c))?,
+        head_norm: norm(&mut l, "nextn.shared_head_norm.weight")?,
+        attn_norm: norm(&mut l, "attn_norm.weight")?,
+        post_norm: norm(&mut l, "post_attention_norm.weight")?,
+        hc,
         attention: AttentionWeights {
             q: l.matrix(&n("attn_q.weight"), 2 * q, c.hidden)?,
             k: l.matrix(&n("attn_k.weight"), kv, c.hidden)?,
