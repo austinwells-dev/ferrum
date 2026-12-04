@@ -325,15 +325,17 @@ impl HybridModel {
         let ix = c.qwen4exp.as_ref().expect("indexer geometry").indexer;
         let qs = s.qsa.as_ref().expect("indexer scratch");
         let group = c.heads / c.kv_heads;
-        if c.head_dim != 256 || group > 8 {
+        if c.head_dim != 256 {
             return Err(Error::Config(
-                "sparse attention covers 256-wide heads with at most 8 per KV head".into(),
+                "sparse attention covers 256-wide heads".into(),
             ));
         }
+        // A threadgroup takes up to 8 query heads of a KV head.
+        let groups = c.kv_heads * group.div_ceil(8);
         let kv_rows = kc.shape().dimensions()[0];
         let most = top_blocks(&ix) * ix.block + ix.block - 1;
         // Few rows leave the GPU idle: split each row's slots.
-        let splits = match m * c.kv_heads {
+        let splits = match m * groups {
             n if n >= 128 => 1,
             n => 128usize
                 .div_ceil(n)
@@ -372,7 +374,7 @@ impl HybridModel {
             ],
             &[att.binding(), s.attn_partial.binding(), s.attn_ml.binding()],
             &args.0,
-            [m, c.kv_heads, splits],
+            [m, groups, splits],
             [32, 1, 1],
             ATTN_SHARED,
         )?;

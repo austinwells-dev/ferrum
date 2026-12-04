@@ -36,7 +36,7 @@ Tensor names that changed (header, every quant checked):
 | `attn_qkv` + `attn_gate` (GDN) | `attn_qkv_gate` [2048 → 12,288] | rows 0..8,192 are qkv, the last 4,096 (`d_state × dt_rank`) are z |
 | `ssm_beta` + `ssm_alpha` | `ssm_beta_alpha` [2048 → 64] | first 32 rows beta, last 32 alpha |
 | `hc_{attn,ffn}_down` + `hc_{attn,ffn}_inject` | `hc_{attn,ffn}_down_inject` [8192 → 260] | first 256 rows down, last 4 inject |
-| (none) | `blk.40.nextn.{eh_proj, enorm, hnorm, hc_head_norm, hc_head_down, hc_head_up}` | see [MTP](#5-mtp) |
+| (none) | `blk.40.nextn.{eh_proj, enorm, hnorm, hc_head_norm, hc_head_down, hc_head_up}` | see [Phases](#phases) |
 
 The hyper-connection weights are Q8_0 in the file (Q5_K in the MTP block), not BF16. Ferrum's `hc_matrix` expects BF16 and quantizes it to Q8_0 itself.
 

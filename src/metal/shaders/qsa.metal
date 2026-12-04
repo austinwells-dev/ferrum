@@ -219,7 +219,7 @@ struct QsaAttnArgs {
     uint tokens;
     uint heads;
     uint kv_heads;
-    uint group;          // heads / kv_heads, at most 8
+    uint group;          // heads / kv_heads
     uint position;       // cache position of query row 0
     uint cache_stride;   // halfs between cached positions
     uint kv_rows;
@@ -241,7 +241,8 @@ inline uint qsa_slot_key(constant QsaAttnArgs & p, device const uint * sel, uint
 // Q arrives in F16, pre-scaled. K and V tiles of 32 keys are gathered through
 // threadgroup memory. With one split the result is normalized, gated and
 // written to `out`; otherwise partials go to `po`/`pml` for `h_flash_reduce`.
-// grid (tokens, kv_heads, splits); threads 32; 256-wide heads.
+// A threadgroup takes up to 8 of a KV head's query heads (Qwen3.8 has 12).
+// grid (tokens, kv_heads * ceil(group / 8), splits); threads 32; 256-wide heads.
 template <bool Q8>
 void qsa_attn_impl(constant QsaAttnArgs & p, device const half * q, device const half * kc,
                    device const half * vc, device const float * qg, device const uint * sel,
@@ -254,21 +255,24 @@ void qsa_attn_impl(constant QsaAttnArgs & p, device const half * q, device const
     threadgroup half  * Ps  = (threadgroup half *)(Ss + 8 * C);
     threadgroup float * Ds  = (threadgroup float *)(Ps + 8 * C);
 
-    const uint t = tgpig.x, kvh = tgpig.y, split = tgpig.z;
+    const uint subs = (p.group + 7) / 8;
+    const uint t = tgpig.x, kvh = tgpig.y / subs, split = tgpig.z;
+    const uint g0 = tgpig.y % subs * 8, n_g = min(8u, p.group - g0);
+    const uint h0 = kvh * p.group + g0;
     const uint n_sel = count[t];
     const uint slots = n_sel * p.block + (p.position + t + 1) % p.block;
     const uint begin = split * p.slots_per_split;
     const uint end = min(begin + p.slots_per_split, slots);
     for (uint i = lane; i < 8 * D; i += 32) {
         const uint g = i / D;
-        Qs[i] = g < p.group ? q[((ulong)t * p.heads + kvh * p.group + g) * D + i % D] : 0.h;
+        Qs[i] = g < n_g ? q[((ulong)t * p.heads + h0 + g) * D + i % D] : 0.h;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     simdgroup_float8x8 O[DT];
     for (short i = 0; i < DT; i++) O[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     const uint my_row = lane / 4;
-    const bool row_valid = my_row < p.group;
+    const bool row_valid = my_row < n_g;
     float m = -INFINITY, l = 0.f;
     const ulong head_off = (ulong)kvh * D;
     device const half * k_scales = kv_scales(kc, p.kv_rows, p.cache_stride);
@@ -365,8 +369,8 @@ void qsa_attn_impl(constant QsaAttnArgs & p, device const half * q, device const
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = lane; i < 64; i += 32) {
                 const uint g = i / 8;
-                if (g < p.group) {
-                    const uint h = kvh * p.group + g, d = dt * 8 + i % 8;
+                if (g < n_g) {
+                    const uint h = h0 + g, d = dt * 8 + i % 8;
                     float v = Os[i];
                     if (p.gated) v /= 1.f + exp(-qg[((ulong)t * p.heads + h) * 2 * D + D + d]);
                     out[((ulong)t * p.heads + h) * D + d] = v;
@@ -380,15 +384,15 @@ void qsa_attn_impl(constant QsaAttnArgs & p, device const half * q, device const
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = lane; i < 64; i += 32) {
                 const uint g = i / 8;
-                if (g < p.group) {
-                    const ulong grow = (ulong)split * p.tokens * p.heads + (ulong)t * p.heads + kvh * p.group + g;
+                if (g < n_g) {
+                    const ulong grow = (ulong)split * p.tokens * p.heads + (ulong)t * p.heads + h0 + g;
                     po[grow * D + dt * 8 + i % 8] = Os[i];
                 }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (lane % 4 == 0 && row_valid) {
-            const ulong grow = (ulong)split * p.tokens * p.heads + (ulong)t * p.heads + kvh * p.group + my_row;
+            const ulong grow = (ulong)split * p.tokens * p.heads + (ulong)t * p.heads + h0 + my_row;
             pml[grow * 2] = m;
             pml[grow * 2 + 1] = l;
         }

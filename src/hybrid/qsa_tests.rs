@@ -309,7 +309,9 @@ fn sparse_attention_matches_the_cpu() {
     let (m, pos) = (6usize, 93usize);
     let cells = pos + m;
     let kv_rows = cells.next_multiple_of(32);
-    for (heads, kv_heads) in [(16usize, 2usize), (8, 2)] {
+    // Qwen4's 8 query heads per KV head, 4, and Qwen3.8's 12 (two
+    // threadgroups per KV head).
+    for (heads, kv_heads) in [(16usize, 2usize), (8, 2), (24, 2)] {
         let group = heads / kv_heads;
         let width = kv_heads * D;
         let k_all = random(kv_rows * width, 11);
@@ -402,7 +404,7 @@ fn sparse_attention_matches_the_cpu() {
                     ],
                     &[out.binding(), po.binding(), pml.binding()],
                     &a.0,
-                    [m, kv_heads, splits],
+                    [m, kv_heads * group.div_ceil(8), splits],
                     [32, 1, 1],
                     (8 * 256 + 32 * 256) * 2 + 8 * 32 * 4 + 8 * 32 * 2 + 64 * 4,
                 )
