@@ -379,7 +379,7 @@ fn assert_same(a: &[(String, Vec<u8>)], b: &[(String, Vec<u8>)]) {
     }
 }
 
-fn target() -> HybridConfig {
+pub(crate) fn target() -> HybridConfig {
     HybridConfig {
         variant: Variant::Dense,
         name: "tiny".into(),

@@ -132,7 +132,7 @@ With `--models-dir DIR` the server also offers every other chat GGUF in `DIR`, n
 
 - A request whose `model` names one of them is for that model. Any other `model` value, or none, means the `--model`.
 - When the oldest waiting request is for a model that is not loaded, nothing new starts, the running requests finish, the server unloads the model and loads the other one. The request waits for the load. Clients that alternate between two models therefore reload on every request.
-- A switched-to model gets the largest context that fits, its own sibling `mmproj` projector, its GGUF's recommended sampling under the same command-line overrides, and no drafter: `--draft`, `--alias` and `--mmproj` apply to the `--model` only.
+- A switched-to model gets `--context`, or the largest context that fits when that is larger or not given, its own sibling `mmproj` projector, its GGUF's recommended sampling under the same command-line overrides, and no drafter: `--draft`, `--alias` and `--mmproj` apply to the `--model` only.
 - Slot caches do not survive a switch. With `--slot-save-path` they are saved before it, but the directory holds one model's slots at a time: the next model to save replaces them, and a model only loads slots it wrote itself.
 - If the model fails to load, its requests get 503 and the server goes back to the `--model`. This path has not been exercised.
 - `/tokenize`, `/detokenize`, `/apply-template` and `/v1/messages/count_tokens` take `model` too; `/props` describes the `--model`.

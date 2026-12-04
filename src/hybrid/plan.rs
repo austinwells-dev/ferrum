@@ -34,6 +34,10 @@ pub struct PlanOptions {
     /// every one has its own K/V cache, recurrent state and snapshots, and
     /// they share the weights, scratch, drafter and projector.
     pub parallel: usize,
+    /// A requested context that doesn't fit becomes the largest that does,
+    /// rather than an error (the server's other models, which share the
+    /// `--context` chosen for its `--model`).
+    pub fit_context: bool,
 }
 
 /// Memory a speculative drafter adds: weights, verify and draft buffers,
@@ -58,6 +62,7 @@ impl Default for PlanOptions {
             vision: 0,
             kv_cache: super::KvCache::from_env(),
             parallel: 1,
+            fit_context: false,
         }
     }
 }
@@ -232,7 +237,10 @@ pub fn choose_streaming(
                 },
             )
             .is_ok_and(|p| p.max_context >= wanted);
-            c.stream_experts = !fits;
+            // A file whose experts differ in size between layers (AtomicChat's
+            // mixed Q5_K / IQ4_XS layers) has no single arena slot: it stays
+            // resident, with the context that leaves.
+            c.stream_experts = !fits && super::stream::uniform_experts(file, c);
         }
     }
 }
@@ -342,6 +350,7 @@ pub fn plan_for_weights(
                 c.trained_context
             )));
         }
+        Some(requested) if requested > fits && options.fit_context && fits > 0 => fits,
         Some(requested) if requested > fits => {
             return Err(Error::Config(format!(
                 "context {requested} needs {} MiB but the budget is {} MiB; the largest context that fits is {fits}",
@@ -360,4 +369,46 @@ pub fn plan_for_weights(
         )));
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A requested context that doesn't fit is an error, unless
+    /// `fit_context` asks for the largest that does.
+    #[test]
+    fn requested_context_shrinks_only_when_asked() {
+        let c = crate::hybrid::draft::tests::target();
+        let options = PlanOptions {
+            // About 124 MiB before any context and 1 KiB per position.
+            budget: Some(127 << 20),
+            context: Some(4096),
+            ..PlanOptions::default()
+        };
+        let fits = plan_for_weights(
+            0,
+            &c,
+            0,
+            PlanOptions {
+                context: None,
+                ..options
+            },
+        )
+        .unwrap()
+        .max_context;
+        assert!(fits > 0 && fits < 4096, "{fits}");
+        assert!(plan_for_weights(0, &c, 0, options).is_err());
+        let shrunk = plan_for_weights(
+            0,
+            &c,
+            0,
+            PlanOptions {
+                fit_context: true,
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(shrunk.context, fits);
+    }
 }

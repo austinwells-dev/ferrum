@@ -20,7 +20,7 @@
 #![forbid(unsafe_code)]
 mod gguf;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub use gguf::{check_tokenizer, is_dflash};
 
 use super::{
