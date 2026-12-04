@@ -161,6 +161,17 @@ pub struct AttentionWeights {
     /// Spark's `[heads, hidden]` output gate: each head's attention output is
     /// scaled by sigmoid(gate · attn_norm(x)).
     pub head_gate: Option<Matrix>,
+    /// qwen4exp's sparse-attention indexer (`engine::qsa`).
+    pub indexer: Option<IndexerWeights>,
+}
+
+/// The QSA indexer of one attention layer: `[key_dim]` raw keys and
+/// `[heads, key_dim]` queries from the layer's input, and their RMS norms.
+pub struct IndexerWeights {
+    pub q: Matrix,
+    pub k: Matrix,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
 }
 
 pub struct DeltaWeights {
@@ -603,6 +614,21 @@ impl Loader<'_> {
             format: Format::Bf16,
             row_bytes: cols * 2,
             storage,
+        })
+    }
+
+    /// The QSA indexer of the layer whose tensor names `n` makes.
+    fn indexer(
+        &mut self,
+        n: &dyn Fn(&str) -> String,
+        ix: &super::config::IndexerConfig,
+        hidden: usize,
+    ) -> Result<IndexerWeights> {
+        Ok(IndexerWeights {
+            q: self.matrix_or_bf16(&n("indexer.q_proj.weight"), ix.heads * ix.key_dim, hidden)?,
+            k: self.matrix_or_bf16(&n("indexer.k_proj.weight"), ix.key_dim, hidden)?,
+            q_norm: self.vector(&n("indexer.q_norm.weight"), ix.key_dim)?,
+            k_norm: self.vector(&n("indexer.k_norm.weight"), ix.key_dim)?,
         })
     }
 
@@ -1132,6 +1158,10 @@ fn load_weights(
                     true => Some(l.matrix_or_bf16(&n("attn_gate.weight"), c.heads, c.hidden)?),
                     false => None,
                 },
+                indexer: match &c.qwen4exp {
+                    Some(q) => Some(l.indexer(&n, &q.indexer, c.hidden)?),
+                    None => None,
+                },
             })
         } else if c.variant == Variant::Lfm3 {
             if l.file.tensors().contains_key(&n("attn_q.weight")) {
@@ -1519,6 +1549,7 @@ pub fn load_mtp(device: &MetalDevice, file: &mut GgufFile, c: &HybridConfig) -> 
             k_norm: Some(l.vector(&n("attn_k_norm.weight"), c.head_dim)?),
             sinks: None,
             head_gate: None,
+            indexer: None,
         },
         ffn: match routed {
             true => Ffn::Moe(l.moe(&n, c, None)?),

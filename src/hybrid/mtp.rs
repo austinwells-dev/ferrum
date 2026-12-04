@@ -323,6 +323,7 @@ impl Mtp {
             m,
             pos,
             rope,
+            false,
         )?;
         t.add_rmsnorm(d, &x1, &mix, &w.post_norm, &x0, &xn, m)?;
         match &w.ffn {

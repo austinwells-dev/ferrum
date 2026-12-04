@@ -29,6 +29,8 @@ mod mlx_tests;
 pub mod mtp;
 pub mod plan;
 pub mod ple;
+#[cfg(test)]
+mod qsa_tests;
 pub mod runtime;
 pub mod session;
 pub mod speculative;

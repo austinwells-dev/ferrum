@@ -145,9 +145,6 @@ pub fn weight_bytes(file: &GgufFile, c: &HybridConfig) -> usize {
         .tensors()
         .values()
         .filter(|t| trunk(&t.name))
-        // qwen4exp's sparse-attention indexer is not loaded: below its
-        // top-k of 2048 positions, its attention is dense attention.
-        .filter(|t| !t.name.contains(".indexer."))
         .map(|t| match super::weights::quantizes_hc(&t.name, t.type_id) {
             // BF16 to Q8_0: 34 bytes per 32 values in place of 64.
             true => page(t.byte_len / 64 * 34),

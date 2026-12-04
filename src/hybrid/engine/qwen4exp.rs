@@ -147,6 +147,19 @@ impl HybridModel {
         if let Some(emb) = &emb {
             self.dump_named(d, "ple_embd", emb)?;
         }
+        // Sparse attention once a row sees more blocks than it keeps. Block
+        // keys at or past `pos` were pooled from rows this forward replaces.
+        let ix = q.indexer;
+        let qsa = qsa::QsaPass {
+            sparse: pos + m > qsa::dense_limit(&ix),
+            pooled: state.pooled_blocks.min(pos / ix.block),
+        };
+        if qsa.sparse && rope.tree.is_some() {
+            return Err(Error::Config(format!(
+                "a draft-tree verify past {} positions needs tree-aware sparse attention",
+                qsa::dense_limit(&ix)
+            )));
+        }
         for (i, layer) in self.weights.layers.iter().enumerate() {
             let pair = layer
                 .hc
@@ -164,7 +177,31 @@ impl HybridModel {
             self.dump(d, "hc_mixed", i, &rows(xn, 0, m, h)?)?;
             match &layer.mixer {
                 Mixer::Attention(a) => {
-                    self.attention(d, s, a, state, i, xn, mix, m, pos, rope)?;
+                    let sparse = match &a.indexer {
+                        Some(w) => {
+                            self.qsa_select(d, s, w, state, i, xn, m, pos, rope, qsa)?;
+                            qsa.sparse
+                        }
+                        None => false,
+                    };
+                    let (Some(kc), Some(vc)) = (&state.k[i], &state.v[i]) else {
+                        return Err(Error::Config("attention layer without a K/V cache".into()));
+                    };
+                    self.attention_with(
+                        d,
+                        s,
+                        a,
+                        kc,
+                        vc,
+                        state.ring[i],
+                        i,
+                        xn,
+                        mix,
+                        m,
+                        pos,
+                        rope,
+                        sparse,
+                    )?;
                     self.dump(d, "attn_output", i, &rows(mix, 0, m, h)?)?;
                 }
                 Mixer::Delta(w) => {
@@ -225,6 +262,11 @@ impl HybridModel {
             true => state.ple_pending = tokens.to_vec(),
             false => state.push_ple_tokens(tokens),
         }
+        // A verify's rows may not be kept: its block keys are not trusted.
+        state.pooled_blocks = match qsa.sparse && !verify {
+            true => (pos + m) / ix.block,
+            false => qsa.pooled,
+        };
         Ok(())
     }
 

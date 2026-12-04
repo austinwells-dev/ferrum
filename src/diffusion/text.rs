@@ -117,6 +117,7 @@ impl TextEncoder {
                     k_norm: Some(vector(format!("{a}k_norm.weight"), cfg.head_dim)?),
                     sinks: None,
                     head_gate: None,
+                    indexer: None,
                 }),
                 ffn: Ffn::Dense(DenseFfn {
                     gate: matrix(&format!("{p}mlp.gate_proj.weight"), cfg.ffn, hidden)?,

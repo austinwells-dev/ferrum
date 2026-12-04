@@ -56,6 +56,10 @@ fn main() -> Result<()> {
         .split_whitespace()
         .map(|v| v.parse().expect("token id"))
         .collect();
+    if let Some(n) = flag("--decode") {
+        let n: usize = n.parse().expect("--decode N");
+        return decode_check(&args[1], &reference, &ids, n);
+    }
 
     let (logits, vocab) = match no_run {
         true => {
@@ -66,8 +70,14 @@ fn main() -> Result<()> {
             }
         }
         false => {
+            // Long prompts are dumped without their logits (`result_output`):
+            // the head then runs on the last row only.
+            let with_logits = layer_check::read_index(&reference)?
+                .iter()
+                .any(|e| e.name == "result_output");
             let device = MetalDevice::new()?;
-            let loaded = hybrid::load(&device, &args[1], ids.len(), ids.len())?;
+            let logit_rows = if with_logits { ids.len() } else { 1 };
+            let loaded = hybrid::load(&device, &args[1], ids.len(), logit_rows)?;
             let model = &loaded.model;
             let mut state = HybridState::new(
                 &device,
@@ -75,10 +85,16 @@ fn main() -> Result<()> {
                 ids.len() + 64,
                 model.max_forward_rows(),
             )?;
-            (
-                model.forward_all_logits(&device, &mut state, &ids)?,
-                model.config.vocab,
-            )
+            match with_logits {
+                true => (
+                    model.forward_all_logits(&device, &mut state, &ids)?,
+                    model.config.vocab,
+                ),
+                false => {
+                    model.forward(&device, &mut state, &ids, hybrid::Output::None)?;
+                    (Vec::new(), 1)
+                }
+            }
         }
     };
 
@@ -135,5 +151,46 @@ fn main() -> Result<()> {
         }
         None => println!("all within min cosine {min_cosine}"),
     }
+    Ok(())
+}
+
+/// `--decode N`: the prompt but its last N tokens in one forward, then those
+/// one at a time (the decode kernels), each row's logits against the
+/// reference's.
+fn decode_check(model: &str, reference: &std::path::Path, ids: &[u32], n: usize) -> Result<()> {
+    let index = layer_check::read_index(reference)?;
+    let e = index
+        .iter()
+        .find(|e| e.name == "result_output")
+        .expect("the reference has logits");
+    let all = layer_check::read_values(reference, e)?;
+    let vocab = e.dims[0];
+    let device = MetalDevice::new()?;
+    let loaded = hybrid::load(&device, model, ids.len(), 1)?;
+    let model = &loaded.model;
+    let mut state = HybridState::new(
+        &device,
+        &model.config,
+        ids.len() + 64,
+        model.max_forward_rows(),
+    )?;
+    let split = ids.len() - n;
+    if split > 0 {
+        model.forward(&device, &mut state, &ids[..split], hybrid::Output::None)?;
+    }
+    let mut same = 0;
+    for (i, &id) in ids.iter().enumerate().skip(split) {
+        let hybrid::Produced::Logits(l) =
+            model.forward(&device, &mut state, &[id], hybrid::Output::Logits)?
+        else {
+            unreachable!("asked for logits")
+        };
+        let r = &all[i * vocab..(i + 1) * vocab];
+        let a = layer_check::agreement(&l, r);
+        let (top, _) = layer_check::top1_agreement(&l, r, vocab);
+        same += top;
+        println!("row {i:4}  cosine {:.6}  top-1 {}", a.cosine, top == 1);
+    }
+    println!("decode top-1 {same}/{n}");
     Ok(())
 }
