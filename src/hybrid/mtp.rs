@@ -125,6 +125,10 @@ impl Mtp {
         search: TreeSearch,
     ) -> Result<Self> {
         let c = &target.config;
+        // Qwen4's draft step is mostly its 248K-row head: over the first
+        // 32,768 ids a 3-draft step took 4.6 ms against 14.7, and acceptance
+        // went from 2.29 to 2.26 tokens per pass.
+        let vocab = vocab.or(c.qwen4exp.as_ref().map(|_| 32_768));
         let head_rows = vocab.map_or(c.vocab, |v| v.clamp(1024, c.vocab));
         let mut file = GgufFile::open(path)?;
         let weights = load_mtp(d, &mut file, c)?;

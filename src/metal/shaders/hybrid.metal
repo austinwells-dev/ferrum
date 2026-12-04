@@ -889,7 +889,33 @@ void mv_q6_K(constant ProjArgs & a, device const char * w, device const float * 
     const short q_offset_l =  64*ip + l0;
     const short q_offset_h =  32*ip + l0;
     const int nrows = min(int(NR0), int(a.n) - first_row);
-    for (int i = ix; i < nb; i += 2) {
+    if (nb == 1) {
+        // One block per row (Qwen4's hyper-connection up-projections): the
+        // two half-simdgroups take alternate rows instead of one idling.
+        device const float * yp = yy + y_offset;
+        for (short l = 0; l < 4; ++l) {
+            yl[4*l + 0] = yp[l +  0];
+            yl[4*l + 1] = yp[l + 32];
+            yl[4*l + 2] = yp[l + 64];
+            yl[4*l + 3] = yp[l + 96];
+        }
+        for (short row = ix; row < nrows; row += 2) {
+            device const block_q6_K * b = (device const block_q6_K *) ((device const char *) xq + (ulong)row*a.row_bytes);
+            device const uchar * q1 = b->ql + q_offset_l;
+            device const uchar * q2 = q1 + 32;
+            device const uchar * qh = b->qh + q_offset_h;
+            device const char  * sc = b->scales + is;
+            float4 sums = {0.f, 0.f, 0.f, 0.f};
+            FOR_UNROLL (short l = 0; l < 4; ++l) {
+                sums[0] += yl[4*l + 0] * ((char)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
+                sums[1] += yl[4*l + 1] * ((char)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
+                sums[2] += yl[4*l + 2] * ((char)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
+                sums[3] += yl[4*l + 3] * ((char)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
+            }
+            sumf[row] = float(b->d) * (sums[0] * sc[0] + sums[1] * sc[2] + sums[2] * sc[4] + sums[3] * sc[6]);
+        }
+    }
+    for (int i = ix; i < nb && nb > 1; i += 2) {
         device const uchar * q1 = xq[i].ql + q_offset_l;
         device const uchar * q2 = q1 + 32;
         device const uchar * qh = xq[i].qh + q_offset_h;

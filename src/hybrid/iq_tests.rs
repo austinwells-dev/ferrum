@@ -1577,6 +1577,25 @@ fn q3_k_projections_match_the_cpu_dequant() {
     assert_close(&yt.to_f32(), &want, "q3_k as q6_k routes");
 }
 
+/// Q6_K rows of a single block (Qwen4's hyper-connection up-projections)
+/// take the kernel's alternate-row path; an odd row count leaves one half
+/// of the last simdgroup without a row.
+#[test]
+fn q6_k_single_block_rows_match_the_cpu_dequant() {
+    let d = MetalDevice::new().unwrap();
+    let (rows, cols) = (13, 256);
+    let (_, q6) = q3k_blocks(rows, 21);
+    let mut dense = vec![0f32; rows * cols];
+    dequant_q6_k(&q6, &mut dense);
+    let w = Matrix::from_packed(&d, rows, cols, 1, Format::Q6K, &q6).unwrap();
+    let x = random(cols, 3);
+    let xt = Tensor::from_f32(&d, [cols], DType::F32, &x).unwrap();
+    let yt = Tensor::zeros(&d, [rows], DType::F32).unwrap();
+    HybridModel::project(&d, &w, &xt, 1, &yt).unwrap();
+    let want: Vec<f32> = (0..rows).map(|r| dot_rows(&x, &dense, cols, r)).collect();
+    assert_close(&yt.to_f32(), &want, "q6_k one block per row");
+}
+
 /// ggml's `dequantize_row_q2_0`: four 2-bit codes per byte, low bits first,
 /// each worth `d * (code - 1)`.
 fn dequant_q2_0(x: &[u8], out: &mut [f32]) {
