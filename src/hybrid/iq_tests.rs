@@ -1896,3 +1896,29 @@ fn gsq_formats_look_up_rows_like_the_cpu_dequant() {
         assert_eq!(y.to_f32(), want, "{}", kind.format.name());
     }
 }
+
+#[test]
+fn q8_0_narrow_rows_match_cpu_across_simd_boundary() {
+    let d = MetalDevice::new().unwrap();
+    let rows = 13;
+    for cols in [128, 256, 512, 1024] {
+        let mut packed = Vec::new();
+        let mut dense = Vec::new();
+        for block in 0..rows * cols / 32 {
+            let scale = (block % 7 + 1) as f32 / 128.;
+            packed.extend(half::f16::from_f32(scale).to_le_bytes());
+            for lane in 0..32 {
+                let q = (block * 71 + lane * 13) as i8;
+                packed.push(q as u8);
+                dense.push(q as f32 * scale);
+            }
+        }
+        let w = Matrix::from_packed(&d, rows, cols, 1, Format::Q8_0, &packed).unwrap();
+        let x = random(cols, 3);
+        let xt = Tensor::from_f32(&d, [cols], DType::F32, &x).unwrap();
+        let yt = Tensor::zeros(&d, [rows], DType::F32).unwrap();
+        HybridModel::project(&d, &w, &xt, 1, &yt).unwrap();
+        let want: Vec<f32> = (0..rows).map(|r| dot_rows(&x, &dense, cols, r)).collect();
+        assert_close(&yt.to_f32(), &want, "q8_0 narrow rows");
+    }
+}

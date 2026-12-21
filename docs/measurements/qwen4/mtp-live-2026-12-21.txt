@@ -1,0 +1,15 @@
+# Qwen4 MTP live comparison, 2026-12-21
+
+Machine: Apple M5, 32 GB. Model: Qwen4-35B-A3B UD-IQ4_XS. Prompt: `Write a short paragraph about memory bandwidth.` 128 generated tokens, greedy, no thinking.
+
+Command: `ferrum-cli --model MODEL --prompt PROMPT --max-tokens 128 --no-think [--draft mtp --draft-max N]`
+
+| setup | decode tok/s | acceptance |
+|---|---:|---:|
+| plain | 32.7 | — |
+| MTP, 1 draft | 40.4 | 1.61 |
+| MTP, 2 drafts | 40.3 | 1.86 |
+| MTP, 3 drafts | 34.9 | 1.86 |
+| MTP, 4 drafts | 19.7 | 1.91 |
+
+MTP with two drafts is the best measured setting on this prompt, about 1.23x plain decoding. Larger draft counts spend more on verification than they recover.
