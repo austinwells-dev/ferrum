@@ -1901,7 +1901,7 @@ fn gsq_formats_look_up_rows_like_the_cpu_dequant() {
 fn q8_0_narrow_rows_match_cpu_across_simd_boundary() {
     let d = MetalDevice::new().unwrap();
     let rows = 13;
-    for cols in [128, 256, 512] {
+    for cols in [128, 256, 512, 1024] {
         let mut packed = Vec::new();
         let mut dense = Vec::new();
         for block in 0..rows * cols / 32 {

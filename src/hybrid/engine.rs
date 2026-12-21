@@ -3801,8 +3801,9 @@ impl HybridModel {
         // mv_q8_0 assigns eight 32-value blocks to each SIMD group. For
         // Qwen4's 256-wide HC projections only group zero contributes.
         // It clears the entire reduction scratch before writing its sum.
-        let simds = if w.format == Format::Q8_0 && w.cols <= 256 {
-            1
+        let simds = if w.format == Format::Q8_0 {
+            // Each SIMD group consumes eight 32-value blocks.
+            w.cols.div_ceil(256).min(simds)
         } else {
             simds
         };
