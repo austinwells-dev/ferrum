@@ -34,6 +34,10 @@ pub struct PlanOptions {
     /// every one has its own K/V cache, recurrent state and snapshots, and
     /// they share the weights, scratch, drafter and projector.
     pub parallel: usize,
+    /// A requested context that doesn't fit becomes the largest that does,
+    /// rather than an error (the server's other models, which share the
+    /// `--context` chosen for its `--model`).
+    pub fit_context: bool,
 }
 
 /// Memory a speculative drafter adds: weights, verify and draft buffers,
@@ -58,6 +62,7 @@ impl Default for PlanOptions {
             vision: 0,
             kv_cache: super::KvCache::from_env(),
             parallel: 1,
+            fit_context: false,
         }
     }
 }
@@ -131,7 +136,9 @@ impl MemoryPlan {
 }
 
 /// Weight bytes the loader will allocate: every trunk tensor, page-rounded,
-/// plus a second embedding copy when the output projection is tied.
+/// plus a second embedding copy when the output projection is tied. The
+/// n-gram table stays in the file (`ple`), also when it shares the model's
+/// only shard.
 pub fn weight_bytes(file: &GgufFile, c: &HybridConfig) -> usize {
     let trunk = |name: &str| match name.strip_prefix("blk.") {
         Some(rest) => rest
@@ -144,10 +151,7 @@ pub fn weight_bytes(file: &GgufFile, c: &HybridConfig) -> usize {
     let mut total: usize = file
         .tensors()
         .values()
-        .filter(|t| trunk(&t.name))
-        // qwen4exp's sparse-attention indexer is not loaded: below its
-        // top-k of 2048 positions, its attention is dense attention.
-        .filter(|t| !t.name.contains(".indexer."))
+        .filter(|t| trunk(&t.name) && t.name != super::ple::TABLE)
         .map(|t| match super::weights::quantizes_hc(&t.name, t.type_id) {
             // BF16 to Q8_0: 34 bytes per 32 values in place of 64.
             true => page(t.byte_len / 64 * 34),
@@ -193,6 +197,51 @@ pub fn model_chunk(c: &HybridConfig, chunk: usize) -> usize {
         0 if super::streams_experts(c) => STREAMED_CHUNK,
         0 => DEFAULT_CHUNK,
         n => n,
+    }
+}
+
+/// Context a model must fit with its experts resident to be loaded that way
+/// rather than streamed (or the requested context, when smaller).
+pub const RESIDENT_MIN_CONTEXT: usize = 32768;
+
+/// Decide whether a qwen4exp model streams its routed experts: not when the
+/// whole model fits the budget with `RESIDENT_MIN_CONTEXT` positions (Qwen4
+/// 35B-A3B at 4 bits and under on a 32 GB Mac), else yes (Qwen3.8-Flash-Next).
+/// `FERRUM_STREAM_EXPERTS=1` or `=0` forces it either way.
+pub fn choose_streaming(
+    file: &GgufFile,
+    c: &mut HybridConfig,
+    recommended_working_set: usize,
+    options: PlanOptions,
+) {
+    if c.variant != super::config::Variant::Qwen4Exp {
+        return;
+    }
+    match std::env::var("FERRUM_STREAM_EXPERTS").as_deref() {
+        Ok("1") => c.stream_experts = true,
+        Ok("0") => c.stream_experts = false,
+        _ => {
+            c.stream_experts = false;
+            let wanted = options
+                .context
+                .unwrap_or(RESIDENT_MIN_CONTEXT)
+                .min(RESIDENT_MIN_CONTEXT)
+                .min(c.trained_context);
+            let fits = plan(
+                file,
+                c,
+                recommended_working_set,
+                PlanOptions {
+                    context: None,
+                    ..options
+                },
+            )
+            .is_ok_and(|p| p.max_context >= wanted);
+            // A file whose experts differ in size between layers (AtomicChat's
+            // mixed Q5_K / IQ4_XS layers) has no single arena slot: it stays
+            // resident, with the context that leaves.
+            c.stream_experts = !fits && super::stream::uniform_experts(file, c);
+        }
     }
 }
 
@@ -301,6 +350,7 @@ pub fn plan_for_weights(
                 c.trained_context
             )));
         }
+        Some(requested) if requested > fits && options.fit_context && fits > 0 => fits,
         Some(requested) if requested > fits => {
             return Err(Error::Config(format!(
                 "context {requested} needs {} MiB but the budget is {} MiB; the largest context that fits is {fits}",
@@ -319,4 +369,46 @@ pub fn plan_for_weights(
         )));
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A requested context that doesn't fit is an error, unless
+    /// `fit_context` asks for the largest that does.
+    #[test]
+    fn requested_context_shrinks_only_when_asked() {
+        let c = crate::hybrid::draft::tests::target();
+        let options = PlanOptions {
+            // About 124 MiB before any context and 1 KiB per position.
+            budget: Some(127 << 20),
+            context: Some(4096),
+            ..PlanOptions::default()
+        };
+        let fits = plan_for_weights(
+            0,
+            &c,
+            0,
+            PlanOptions {
+                context: None,
+                ..options
+            },
+        )
+        .unwrap()
+        .max_context;
+        assert!(fits > 0 && fits < 4096, "{fits}");
+        assert!(plan_for_weights(0, &c, 0, options).is_err());
+        let shrunk = plan_for_weights(
+            0,
+            &c,
+            0,
+            PlanOptions {
+                fit_context: true,
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(shrunk.context, fits);
+    }
 }

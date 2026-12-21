@@ -161,6 +161,17 @@ pub struct AttentionWeights {
     /// Spark's `[heads, hidden]` output gate: each head's attention output is
     /// scaled by sigmoid(gate · attn_norm(x)).
     pub head_gate: Option<Matrix>,
+    /// qwen4exp's sparse-attention indexer (`engine::qsa`).
+    pub indexer: Option<IndexerWeights>,
+}
+
+/// The QSA indexer of one attention layer: `[key_dim]` raw keys and
+/// `[heads, key_dim]` queries from the layer's input, and their RMS norms.
+pub struct IndexerWeights {
+    pub q: Matrix,
+    pub k: Matrix,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
 }
 
 pub struct DeltaWeights {
@@ -606,6 +617,21 @@ impl Loader<'_> {
         })
     }
 
+    /// The QSA indexer of the layer whose tensor names `n` makes.
+    fn indexer(
+        &mut self,
+        n: &dyn Fn(&str) -> String,
+        ix: &super::config::IndexerConfig,
+        hidden: usize,
+    ) -> Result<IndexerWeights> {
+        Ok(IndexerWeights {
+            q: self.matrix_or_bf16(&n("indexer.q_proj.weight"), ix.heads * ix.key_dim, hidden)?,
+            k: self.matrix_or_bf16(&n("indexer.k_proj.weight"), ix.key_dim, hidden)?,
+            q_norm: self.vector(&n("indexer.q_norm.weight"), ix.key_dim)?,
+            k_norm: self.vector(&n("indexer.k_norm.weight"), ix.key_dim)?,
+        })
+    }
+
     /// A row-stacked matrix (Spark's fused `attn_qkv`) split into consecutive
     /// blocks of `parts` rows, each copied into its own storage.
     fn split(&mut self, name: &str, parts: &[usize], cols: usize) -> Result<Vec<Matrix>> {
@@ -728,6 +754,19 @@ impl Loader<'_> {
     fn hc(&mut self, prefix: &str, c: &HybridConfig, inject: bool) -> Result<HcWeights> {
         let q = c.qwen4exp.as_ref().expect("qwen4exp geometry");
         let wide = q.hc_streams * c.hidden;
+        // Qwen4 stores `down` and `inject` as one matrix: the down rows, then
+        // the inject rows (llama.cpp's `hc_*_down_inject`).
+        let fused = format!("{prefix}_down_inject.weight");
+        if inject && self.file.tensors().contains_key(&fused) {
+            let mut parts = self.split(&fused, &[q.hc_low_rank, q.hc_streams], wide)?;
+            let inject = parts.pop().expect("two parts");
+            return Ok(HcWeights {
+                norm: self.vector(&format!("{prefix}_norm.weight"), wide)?,
+                down: parts.pop().expect("two parts"),
+                up: self.hc_matrix(&format!("{prefix}_up.weight"), wide, q.hc_low_rank)?,
+                inject: Some(inject),
+            });
+        }
         Ok(HcWeights {
             norm: self.vector(&format!("{prefix}_norm.weight"), wide)?,
             down: self.hc_matrix(&format!("{prefix}_down.weight"), q.hc_low_rank, wide)?,
@@ -990,10 +1029,8 @@ fn load_weights(
         return load_inkling(device, file, c);
     }
     let qwen4exp = c.variant == Variant::Qwen4Exp;
-    if qwen4exp && (stream.is_none() || !head) {
-        return Err(Error::Config(
-            "qwen4exp (Qwen3.8-Flash-Next) runs only with its experts streamed".into(),
-        ));
+    if qwen4exp && !head {
+        return Err(Error::Config("qwen4exp loads only with its head".into()));
     }
     let mut l = Loader {
         device,
@@ -1121,6 +1158,10 @@ fn load_weights(
                     true => Some(l.matrix_or_bf16(&n("attn_gate.weight"), c.heads, c.hidden)?),
                     false => None,
                 },
+                indexer: match &c.qwen4exp {
+                    Some(q) => Some(l.indexer(&n, &q.indexer, c.hidden)?),
+                    None => None,
+                },
             })
         } else if c.variant == Variant::Lfm3 {
             if l.file.tensors().contains_key(&n("attn_q.weight")) {
@@ -1136,11 +1177,40 @@ fn load_weights(
             })
         } else {
             let v_heads = c.ssm_v_heads;
+            // Qwen4 fuses qkv with the output gate z, and beta with alpha:
+            // one matrix each, rows in that order.
+            let (qkv, z) = match l.file.tensors().contains_key(&n("attn_qkv_gate.weight")) {
+                true => {
+                    let mut p = l.split(
+                        &n("attn_qkv_gate.weight"),
+                        &[c.conv_channels(), c.ssm_value_dim()],
+                        c.hidden,
+                    )?;
+                    let z = p.pop().expect("two parts");
+                    (p.pop().expect("two parts"), z)
+                }
+                false => (
+                    l.matrix(&n("attn_qkv.weight"), c.conv_channels(), c.hidden)?,
+                    l.matrix(&n("attn_gate.weight"), c.ssm_value_dim(), c.hidden)?,
+                ),
+            };
+            let (beta, alpha) = match l.file.tensors().contains_key(&n("ssm_beta_alpha.weight")) {
+                true => {
+                    let mut p =
+                        l.split(&n("ssm_beta_alpha.weight"), &[v_heads, v_heads], c.hidden)?;
+                    let alpha = p.pop().expect("two parts");
+                    (p.pop().expect("two parts"), alpha)
+                }
+                false => (
+                    l.matrix(&n("ssm_beta.weight"), v_heads, c.hidden)?,
+                    l.matrix(&n("ssm_alpha.weight"), v_heads, c.hidden)?,
+                ),
+            };
             Mixer::Delta(DeltaWeights {
-                qkv: l.matrix(&n("attn_qkv.weight"), c.conv_channels(), c.hidden)?,
-                z: l.matrix(&n("attn_gate.weight"), c.ssm_value_dim(), c.hidden)?,
-                alpha: l.matrix(&n("ssm_alpha.weight"), v_heads, c.hidden)?,
-                beta: l.matrix(&n("ssm_beta.weight"), v_heads, c.hidden)?,
+                qkv,
+                z,
+                alpha,
+                beta,
                 out: l.matrix(&n("ssm_out.weight"), c.hidden, c.ssm_value_dim())?,
                 conv: l.vector(&n("ssm_conv1d.weight"), c.conv_channels() * c.conv_kernel)?,
                 a: l.vector(&n("ssm_a"), v_heads)?,
@@ -1408,12 +1478,23 @@ pub fn load_inkling(
 pub struct MtpWeights {
     pub eh_proj: Matrix,
     pub enorm: Tensor,
+    /// Over the hidden state (with hyper-connections, per stream).
     pub hnorm: Tensor,
-    pub head_norm: Tensor,
-    pub attn_norm: Tensor,
-    pub post_norm: Tensor,
+    /// The Qwen3.5 block's norms; a hyper-connection block has `hc` instead.
+    pub head_norm: Option<Tensor>,
+    pub attn_norm: Option<Tensor>,
+    pub post_norm: Option<Tensor>,
+    pub hc: Option<MtpHc>,
     pub attention: AttentionWeights,
     pub ffn: Ffn,
+}
+
+/// The mixes of a qwen4exp MTP block: before attention, before the FFN,
+/// and before the LM head.
+pub struct MtpHc {
+    pub attn: HcWeights,
+    pub ffn: HcWeights,
+    pub head: HcWeights,
 }
 
 impl MtpWeights {
@@ -1424,18 +1505,18 @@ impl MtpWeights {
                 .iter()
                 .map(|m| m.byte_size())
                 .sum::<usize>()
-            + [
-                &self.enorm,
-                &self.hnorm,
-                &self.head_norm,
-                &self.attn_norm,
-                &self.post_norm,
-            ]
-            .into_iter()
-            .chain(&a.q_norm)
-            .chain(&a.k_norm)
-            .map(|t| t.byte_size())
-            .sum::<usize>()
+            + [&self.enorm, &self.hnorm]
+                .into_iter()
+                .chain(&self.head_norm)
+                .chain(&self.attn_norm)
+                .chain(&self.post_norm)
+                .chain(&a.q_norm)
+                .chain(&a.k_norm)
+                .map(|t| t.byte_size())
+                .sum::<usize>()
+            + self.hc.as_ref().map_or(0, |h| {
+                h.attn.byte_size() + h.ffn.byte_size() + h.head.byte_size()
+            })
     }
 }
 
@@ -1463,13 +1544,27 @@ pub fn load_mtp(device: &MetalDevice, file: &mut GgufFile, c: &HybridConfig) -> 
     };
     let q = c.heads * c.head_dim;
     let kv = c.kv_heads * c.head_dim;
+    // qwen4exp: the block runs on the residual streams (`MtpHc`).
+    let hc = match &c.qwen4exp {
+        Some(_) => Some(MtpHc {
+            attn: l.hc(&n("hc_attn"), c, true)?,
+            ffn: l.hc(&n("hc_ffn"), c, true)?,
+            head: l.hc(&n("nextn.hc_head"), c, false)?,
+        }),
+        None => None,
+    };
+    let plain = hc.is_none();
+    let norm = |l: &mut Loader, name: &str| -> Result<Option<Tensor>> {
+        plain.then(|| l.vector(&n(name), c.hidden)).transpose()
+    };
     Ok(MtpWeights {
         eh_proj: l.matrix(&n("nextn.eh_proj.weight"), c.hidden, 2 * c.hidden)?,
         enorm: l.vector(&n("nextn.enorm.weight"), c.hidden)?,
-        hnorm: l.vector(&n("nextn.hnorm.weight"), c.hidden)?,
-        head_norm: l.vector(&n("nextn.shared_head_norm.weight"), c.hidden)?,
-        attn_norm: l.vector(&n("attn_norm.weight"), c.hidden)?,
-        post_norm: l.vector(&n("post_attention_norm.weight"), c.hidden)?,
+        hnorm: l.vector(&n("nextn.hnorm.weight"), super::engine::mtp_width(c))?,
+        head_norm: norm(&mut l, "nextn.shared_head_norm.weight")?,
+        attn_norm: norm(&mut l, "attn_norm.weight")?,
+        post_norm: norm(&mut l, "post_attention_norm.weight")?,
+        hc,
         attention: AttentionWeights {
             q: l.matrix(&n("attn_q.weight"), 2 * q, c.hidden)?,
             k: l.matrix(&n("attn_k.weight"), kv, c.hidden)?,
@@ -1479,6 +1574,7 @@ pub fn load_mtp(device: &MetalDevice, file: &mut GgufFile, c: &HybridConfig) -> 
             k_norm: Some(l.vector(&n("attn_k_norm.weight"), c.head_dim)?),
             sinks: None,
             head_gate: None,
+            indexer: None,
         },
         ffn: match routed {
             true => Ffn::Moe(l.moe(&n, c, None)?),

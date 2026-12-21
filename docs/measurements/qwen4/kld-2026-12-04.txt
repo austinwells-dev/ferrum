@@ -1,0 +1,24 @@
+# Qwen4-35B-A3B KL divergence against llama.cpp, 2026-12-04
+machine: Apple M5, 32 GB
+model: unsloth/Qwen4-35B-A3B-GGUF, Qwen4-35B-A3B-UD-IQ4_XS (2 shards; n-gram table: shard 2's IQ4_NL)
+branch: feat/qwen4-35b at c69ff4b
+reference: llama.cpp 72a780e6a (build 1103, qwen4exp support), Metal
+corpus: README.md and docs/*.md of ferrum at c69ff4b, concatenated (171,786 bytes)
+base: llama-perplexity -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -f corpus.txt -c 512 --chunks 8 --kl-divergence-base q4-metal.kld
+      Final estimate: PPL = 5.8960 +/- 0.35176
+ferrum: cargo run --release --example hybrid_kld -- Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf q4-metal.kld 8
+
+chunk 0: ppl 14.3927 (llama.cpp 14.3948) mean KLD 0.014860 same top 96.08%
+chunk 1: ppl 14.4224 (llama.cpp 14.4439) mean KLD 0.013767 same top 96.67%
+chunk 2: ppl 10.2814 (llama.cpp 10.3462) mean KLD 0.013377 same top 96.60%
+chunk 3: ppl 7.4179 (llama.cpp 7.4517) mean KLD 0.013492 same top 96.86%
+chunk 4: ppl 7.6174 (llama.cpp 7.6090) mean KLD 0.014347 same top 96.31%
+chunk 5: ppl 5.8627 (llama.cpp 5.8647) mean KLD 0.012864 same top 96.41%
+chunk 6: ppl 5.6810 (llama.cpp 5.6822) mean KLD 0.012123 same top 96.47%
+chunk 7: ppl 5.8961 (llama.cpp 5.8894) mean KLD 0.012399 same top 96.32%
+positions 2040; Ferrum PPL 5.8961; llama.cpp PPL 5.8894; mean KLD 0.012399; median 0.002641; p99 0.158562; max 0.675002; same top-1 96.32%; 19.7 s
+
+## Noise floor: llama.cpp's CPU backend against the same Metal base
+llama-perplexity -m ... -f corpus.txt -c 512 --chunks 8 -ngl 0 --kl-divergence-base q4-metal.kld --kl-divergence
+Mean PPL(Q) 5.972238, PPL(base) 5.889423
+Mean KLD 0.033990; median 0.011582; 99% 0.337008; max 1.247119; same top 93.137 ± 0.560 %

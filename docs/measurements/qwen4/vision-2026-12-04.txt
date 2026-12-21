@@ -1,0 +1,35 @@
+# Qwen4-35B-A3B vision against llama.cpp, 2026-12-04
+machine: Apple M5, 32 GB (on AC power)
+projector: unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf (clip, qwen3vl_merger, projection_dim 2048, 27 blocks, no DeepStack)
+model: Qwen4-35B-A3B-UD-IQ4_XS
+branch: feat/qwen4-35b at 37299a5 (no vision code changes: the Qwen3-VL tower and image positions already handle it)
+reference: llama.cpp 72a780e6a llama-mtmd-cli, Metal:
+  MTMD_DEBUG_EMBEDDINGS=REF.bin llama-mtmd-cli -m MODEL --mmproj mmproj-F16.gguf --image IMG -p hi -n 1 --jinja [--image-max-tokens 1024]
+ferrum: cargo run --release --example hybrid_vision_parity -- mmproj-F16.gguf IMG REF.bin [1024]
+
+## A 512x512 opaque PNG (a red fox in snow; the RGB copy of ~/Models/imgref/fox-512/reference.png)
+ferrum: 256 tokens (grid (16, 16)); llama.cpp: 256 x 2048
+all rows: cosine 0.999958, max |diff| 0.0086, relative RMS 0.00911
+worst row 34: cosine 0.998978, max |diff| 0.0086, relative RMS 0.04904
+
+## A 2580x860 chart scaled to 990 tokens by both (docs/measurements/parallel-slots-2026-10/concurrency-tiel.png as RGB)
+ferrum: 990 tokens (grid (18, 55)); llama.cpp: 990 x 2048
+all rows: cosine 0.999931, max |diff| 0.0143, relative RMS 0.01180
+worst row 467: cosine 0.996737, max |diff| 0.0077, relative RMS 0.08779
+
+## The same fox as RGBA (alpha 240..254 on 39,200 pixels)
+Ferrum shows transparent areas on white; llama.cpp's stb_image load drops alpha. Rows over the
+translucent area differ accordingly:
+all rows: cosine 0.997785, worst row 34: cosine 0.676035
+The same happens with Qwen3.6-35B-A3B's projector (all rows 0.997649, worst row 0.814), and an
+F32-tile vision GEMM changed nothing (0.997910 / 0.686966), so this is the input, not precision.
+
+## End to end (ferrum-server --mmproj mmproj-F16.gguf, temperature 0)
+Fox, "Describe this image in one sentence.":
+  reasoning: "The user wants a single-sentence description of the image. I need to capture the main subject
+  (a red fox), its pose (sitting), the setting (snow), and perhaps the lighting (warm golden glow). ..."
+  (word for word llama-mtmd-cli's reasoning for the same prompt and image)
+  answer: "A red fox with white chest fur sits attentively in the snow, bathed in warm golden light against
+  a softly blurred background." 287 prompt tokens.
+Chart, "What does this chart show? Answer in two sentences.": names both configurations ("No drafter" vs
+  "DFlash drafter"), the model, 1-8 concurrent users and the three panels, and the trend; 1,025 prompt tokens.

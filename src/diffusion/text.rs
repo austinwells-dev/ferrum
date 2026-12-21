@@ -69,6 +69,7 @@ fn hybrid_config(cfg: &TextConfig) -> Result<HybridConfig> {
         inkling: None,
         trained_context: cfg.context,
         kv_cache: KvCache::F16,
+        stream_experts: false,
     };
     config.validate()?;
     Ok(config)
@@ -116,6 +117,7 @@ impl TextEncoder {
                     k_norm: Some(vector(format!("{a}k_norm.weight"), cfg.head_dim)?),
                     sinks: None,
                     head_gate: None,
+                    indexer: None,
                 }),
                 ffn: Ffn::Dense(DenseFfn {
                     gate: matrix(&format!("{p}mlp.gate_proj.weight"), cfg.ffn, hidden)?,

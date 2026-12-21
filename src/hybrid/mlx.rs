@@ -314,6 +314,7 @@ pub fn config(dir: &Path) -> Result<HybridConfig> {
         inkling: None,
         trained_context: u("max_position_embeddings")?,
         kv_cache: KvCache::F16,
+        stream_experts: false,
     };
     config.validate()?;
     Ok(config)
@@ -405,6 +406,7 @@ pub(crate) fn load_weights(d: &MetalDevice, dir: &Path, c: &HybridConfig) -> Res
                 k_norm: Some(vector(&format!("{a}k_norm.weight"), c.head_dim, &same)?),
                 sinks: None,
                 head_gate: None,
+                indexer: None,
             })
         } else {
             let a = format!("{p}linear_attn.");

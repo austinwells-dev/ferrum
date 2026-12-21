@@ -328,6 +328,9 @@ pub struct HybridConfig {
     pub trained_context: usize,
     /// K/V cache format (a load option, not GGUF metadata).
     pub kv_cache: KvCache,
+    /// Routed experts stay in the file and stream into an arena (a load
+    /// decision, `plan::choose_streaming`), not GGUF metadata.
+    pub stream_experts: bool,
 }
 
 impl HybridConfig {
@@ -599,6 +602,8 @@ impl HybridConfig {
             inkling: None,
             trained_context: uint(md, &key("context_length"))?,
             kv_cache: KvCache::F16,
+            // Larger than memory unless `plan::choose_streaming` finds it fits.
+            stream_experts: variant == Variant::Qwen4Exp,
         };
         config.validate()?;
         Ok(config)
@@ -869,6 +874,7 @@ fn inkling<R: std::io::Read + std::io::Seek>(file: &GgufReader<R>) -> Result<Hyb
         inkling: Some(ink),
         trained_context: uint(md, &key("context_length"))?,
         kv_cache: KvCache::F16,
+        stream_experts: false,
     };
     config.validate()?;
     Ok(config)
@@ -908,8 +914,10 @@ fn qwen4exp(
     key: &dyn Fn(&str) -> String,
     attention_layers: &[bool],
 ) -> Result<Qwen4ExpConfig> {
+    // One ratio per block: the trunk's, then any MTP block's (Qwen4's own
+    // MTP block is a QSA layer, ratio 4).
     let ratios = u64_array(md, &key("attention.compress_ratios"))?;
-    if ratios.len() != attention_layers.len()
+    if ratios.len() < attention_layers.len()
         || ratios
             .iter()
             .zip(attention_layers)

@@ -915,12 +915,14 @@ impl MetalDevice {
         const HYBRID: &str = concat!(
             include_str!("shaders/hybrid.metal"),
             include_str!("shaders/hybrid_mlx.metal"),
-            include_str!("shaders/inkling.metal")
+            include_str!("shaders/inkling.metal"),
+            include_str!("shaders/qsa.metal")
         );
         const IMAGE: &str = concat!(
             include_str!("shaders/hybrid.metal"),
             include_str!("shaders/hybrid_mlx.metal"),
             include_str!("shaders/inkling.metal"),
+            include_str!("shaders/qsa.metal"),
             include_str!("shaders/diffusion.metal"),
             include_str!("shaders/diffusion_vae.metal")
         );
@@ -1337,6 +1339,21 @@ mod failed_completion_tests {
         assert!(after.command_buffers - before.command_buffers >= 2);
         assert!(x.to_f32().iter().all(|&v| v == 0.01f32 * 2f32.powi(40)));
         drop(alive);
+    }
+    #[test]
+    fn recycled_chain_stays_within_transient_budget() {
+        use crate::{DType, Tensor};
+        let d = MetalDevice::new().unwrap();
+        let n = 2 * 1024 * 1024;
+        let mut x = Tensor::from_f32(&d, [n], DType::F32, &vec![0.01; n]).unwrap();
+        d.reset_transient_peak();
+        let execution = d.execution().unwrap();
+        for _ in 0..40 {
+            x = d.add(&x, &x).unwrap().tensor;
+        }
+        execution.finish().unwrap();
+        assert!(d.counters().transient_peak_bytes <= 256 * 1024 * 1024);
+        assert!(x.to_f32().iter().all(|&v| v == 0.01f32 * 2f32.powi(40)));
     }
     #[test]
     fn epoch_reuse_orders_rewrites_after_pending_reads() {

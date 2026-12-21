@@ -1,0 +1,136 @@
+Qwen4 router parity, Apple M5 32 GB, Ferrum 3334bee and local checker changes
+Model: Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf with its own IQ4_NL table.
+No FERRUM_PLE_TABLE override. Zero-based rows and layers throughout.
+Saved llama.cpp a-metal reference, distinct from the Q8_0 a-engram record.
+Fresh llama.cpp source checkout 5c28615, local prebuilt Metal library, tools/llama_dump/dump.cpp.
+IDs: 248045 846 198 814 20139 303 1330 22157 3069 279 12515 369 6105 13 248046 198 248045 74455 198
+
+FERRUM_HYBRID_DUMP_DIR=OUT cargo run --locked --release --example hybrid_layer_check -- MODEL a-metal
+ferrum-llama-dump MODEL REF --ids a-metal/ids.txt --filter '^(hc_mixed|ffn_moe_logits|ffn_moe_topk|ffn_out)-(27|29|32|34)$' --cpu per_layer_token_embd
+
+The strict run fails. 204 reference-only entries include reshaped views. Some
+equal-length tensors have different dimensional layouts. The results below
+isolate the named FFN outputs, which have matching shapes. The fresh and saved
+layer 27 FFN inputs agree bitwise in value. Later fresh activations differ
+slightly from the saved run, so compare each router to its own input.
+
+At layer 27, row 4 the input relative L2 difference is about 0.00062.
+The eighth slot switches from 16 to 187. The fresh llama.cpp Metal log
+identifies kernel_mul_mm_tensor_f32_f32, instantiated with half operands.
+The following double precision replay isolates rounding from the input drift.
+For each row the signed margin is score[reference-only ID] minus score[Ferrum-only ID].
+"max_abs" compares the reconstructed matrix to that engine's dumped logits.
+The layer 27 llama.cpp input alone still selects 16 with full precision.
+Truncating that input to half toward zero selects 187. Applying that cast to
+Ferrum's own input still selects 16. Both input drift and arithmetic matter.
+This is not evidence that less precise computation is more accurate.
+
+Replay script (NumPy, gguf, arguments MODEL REF OUT)
+import sys
+from pathlib import Path
+import gguf
+import numpy as np
+
+model, reference, ferrum = sys.argv[1:]
+weights = {t.name: t for t in gguf.GGUFReader(model).tensors}
+
+def read(root, name):
+    return np.fromfile(Path(root)/(name+'.f32'), '<f4').reshape(19,-1).astype('d')
+
+def trunc(x):
+    a=x.astype('e')
+    return np.where(abs(a)>abs(x),np.nextafter(a,np.float16(0)),a).astype('d')
+
+for i,j,r,f in [(27,4,187,16),(29,9,29,247),(32,4,214,199),(32,9,83,199),(34,4,249,162)]:
+    w=weights[f'blk.{i}.ffn_gate_inp.weight']
+    W=gguf.quants.dequantize(w.data,w.tensor_type).astype('d')
+    X=read(reference,f'hc_mixed-{i}_1')
+    Y=read(ferrum,f'hc_mixed-{i}_1')
+    L=read(reference,f'ffn_moe_logits-{i}')
+    F=read(ferrum,f'ffn_moe_logits-0_{i}')
+    print(i,j,'reference ids',read(reference,f'ffn_moe_topk-{i}')[j].astype(int),'Ferrum',F[j].argsort()[::-1][:8])
+    for name,a,b in [('ref',L,L),('ref full',X@W.T,L),('ref nearest',X.astype('e').astype('d')@W.T,L),('ref toward zero',trunc(X)@W.T,L),('Ferrum',F,F),('Ferrum full',Y@W.T,F),('Ferrum toward zero',trunc(Y)@W.T,F)]:
+        print('%-20s margin %+.9f max_abs %.9g'%(name,a[j,r]-a[j,f],abs(a-b).max()))
+
+Replay output
+27 4 reference ids [241 156 180  79 142 166  82 187] Ferrum [241 156 180  79 142 166  82  16]
+ref                  margin +0.000133514 max_abs 0
+ref full             margin -0.000018965 max_abs 0.0047720672
+ref nearest          margin -0.000186793 max_abs 0.00536312865
+ref toward zero      margin +0.000133405 max_abs 8.17979708e-06
+Ferrum               margin -0.000204563 max_abs 0
+Ferrum full          margin -0.000204718 max_abs 1.09102455e-06
+Ferrum toward zero   margin -0.000067022 max_abs 0.00454447929
+29 9 reference ids [176  35 254 207 140 124 117  29] Ferrum [176  35 254 207 140 124 117 247]
+ref                  margin +0.000866413 max_abs 0
+ref full             margin +0.001143774 max_abs 0.00660761295
+ref nearest          margin +0.001490779 max_abs 0.00748224491
+ref toward zero      margin +0.000862550 max_abs 1.33344088e-05
+Ferrum               margin -0.000180721 max_abs 0
+Ferrum full          margin -0.000180195 max_abs 1.67188159e-06
+Ferrum toward zero   margin -0.000427405 max_abs 0.00676441839
+32 4 reference ids [ 83 110  77 207 161  38 214 217] Ferrum [ 83 110  77 207  38 217 161 199]
+ref                  margin +0.023444176 max_abs 0
+ref full             margin +0.023546204 max_abs 0.00474300877
+ref nearest          margin +0.023708798 max_abs 0.00541517894
+ref toward zero      margin +0.023444680 max_abs 8.29397322e-06
+Ferrum               margin -0.002026558 max_abs 0
+Ferrum full          margin -0.002026608 max_abs 1.31578901e-06
+Ferrum toward zero   margin -0.001979141 max_abs 0.00477289701
+32 9 reference ids [163  77 151  84 101 224 164  83] Ferrum [163 151  77  84 101 224 164 199]
+ref                  margin +0.023325443 max_abs 0
+ref full             margin +0.023210498 max_abs 0.00474300877
+ref nearest          margin +0.023058360 max_abs 0.00541517894
+ref toward zero      margin +0.023325755 max_abs 8.29397322e-06
+Ferrum               margin -0.009960175 max_abs 0
+Ferrum full          margin -0.009959905 max_abs 1.31578901e-06
+Ferrum toward zero   margin -0.010015400 max_abs 0.00477289701
+34 4 reference ids [ 30  29 189 184 208  31 180 249] Ferrum [ 30  29 189 184 208 162 180  31]
+ref                  margin +0.035969257 max_abs 0
+ref full             margin +0.035934020 max_abs 0.00602469051
+ref nearest          margin +0.036018991 max_abs 0.00645494771
+ref toward zero      margin +0.035968733 max_abs 8.09401536e-06
+Ferrum               margin -0.023239136 max_abs 0
+Ferrum full          margin -0.023239231 max_abs 1.37646023e-06
+Ferrum toward zero   margin -0.023275744 max_abs 0.00548031292
+
+Controlled interventions using a temporary build at 3334bee, same model,
+reference, IDs and command as above. Immediately after h_moe_route and
+before executing experts, synchronized and copied the picked IDs, replacing
+only the indicated IDs in a fresh buffer. The corresponding weights and
+all other computation were untouched. No reference injection in production.
+One change at layer 27 row 4 eliminates both subsequent threshold failures.
+Changing only layer 29 fixes the layer 32 row 9 route but leaves row 4 wrong.
+Changing both layer 32 routes prevents the layer 34 flip without directly
+changing layer 34. These are diagnostic controls, not passing validation runs.
+
+finalcheck
+ffn_out-27                     0.999249    3.87e-2    7.6018e-2
+ffn_out-29                     0.999101    4.24e-2    5.0737e-2
+ffn_out-32                     0.997784    6.65e-2    1.0004e-1  <-- FAIL
+ffn_out-34                     0.998955    4.57e-2    7.7322e-2  <-- FAIL
+result_output                  0.999848    1.75e-2    8.5296e-1  top-1 18/19
+log27
+ffn_out-27                     0.999999    1.36e-3    1.4832e-3
+ffn_out-29                     0.999999    1.82e-3    1.3975e-3
+ffn_out-32                     0.999999    1.94e-3    1.4595e-3
+ffn_out-34                     0.999999    1.98e-3    1.4242e-3
+result_output                  0.999995    3.07e-3    1.6178e-1  top-1 19/19
+log29
+ffn_out-27                     0.999249    3.87e-2    7.6018e-2
+ffn_out-29                     0.999930    1.19e-2    1.7442e-2
+ffn_out-32                     0.998698    5.10e-2    1.0004e-1  <-- FAIL
+ffn_out-34                     0.999161    4.10e-2    7.7322e-2
+result_output                  0.999872    1.60e-2    8.5296e-1  top-1 18/19
+log32,34
+ffn_out-27                     0.999249    3.87e-2    7.6018e-2
+ffn_out-29                     0.999101    4.24e-2    5.0737e-2
+ffn_out-32                     0.999893    1.47e-2    2.9114e-2
+ffn_out-34                     0.999795    2.03e-2    3.1467e-2
+result_output                  0.999957    9.32e-3    3.9370e-1  top-1 19/19
+log34
+ffn_out-27                     0.999249    3.87e-2    7.6018e-2
+ffn_out-29                     0.999101    4.24e-2    5.0737e-2
+ffn_out-32                     0.997784    6.65e-2    1.0004e-1  <-- FAIL
+ffn_out-34                     0.999520    3.11e-2    4.3222e-2
+result_output                  0.999856    1.69e-2    8.4453e-1  top-1 18/19

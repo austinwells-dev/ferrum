@@ -20,6 +20,15 @@ fn main() -> Result<()> {
         for kv in [KvCache::F16, KvCache::Q8] {
             let mut config = HybridConfig::from_gguf(&file)?;
             config.kv_cache = kv;
+            plan::choose_streaming(
+                &file,
+                &mut config,
+                budget,
+                plan::PlanOptions {
+                    kv_cache: kv,
+                    ..Default::default()
+                },
+            );
             let weights = format!(
                 "{:.2} GiB ({:.2})",
                 gib(plan::weight_bytes(&file, &config)),

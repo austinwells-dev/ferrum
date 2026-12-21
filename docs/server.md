@@ -132,7 +132,7 @@ With `--models-dir DIR` the server also offers every other chat GGUF in `DIR`, n
 
 - A request whose `model` names one of them is for that model. Any other `model` value, or none, means the `--model`.
 - When the oldest waiting request is for a model that is not loaded, nothing new starts, the running requests finish, the server unloads the model and loads the other one. The request waits for the load. Clients that alternate between two models therefore reload on every request.
-- A switched-to model gets the largest context that fits, its own sibling `mmproj` projector, its GGUF's recommended sampling under the same command-line overrides, and no drafter: `--draft`, `--alias` and `--mmproj` apply to the `--model` only.
+- A switched-to model gets `--context`, or the largest context that fits when that is larger or not given, its own sibling `mmproj` projector, its GGUF's recommended sampling under the same command-line overrides, and no drafter: `--draft`, `--alias` and `--mmproj` apply to the `--model` only.
 - Slot caches do not survive a switch. With `--slot-save-path` they are saved before it, but the directory holds one model's slots at a time: the next model to save replaces them, and a model only loads slots it wrote itself.
 - If the model fails to load, its requests get 503 and the server goes back to the `--model`. This path has not been exercised.
 - `/tokenize`, `/detokenize`, `/apply-template` and `/v1/messages/count_tokens` take `model` too; `/props` describes the `--model`.
@@ -224,7 +224,7 @@ ferrum-cli --model tiel.gguf \
 | Flag | Meaning |
 |---|---|
 | `--draft mtp\|lookup\|DIR\|FILE` | Drafter to use (off by default): the MTP head, prompt lookup, a checkpoint directory or its Hugging Face cache entry, or a DFlash GGUF |
-| `--draft-max N` | Most tokens drafted per step, and the depth of draft trees (default: 3 for MTP and lookup, 2 for MTP on MoE targets, 7 for MTP with `--draft-tree`, the trained block size for dense targets, 2 for MoE targets) |
+| `--draft-max N` | Most tokens drafted per step, and the depth of draft trees (default: 3 for MTP and lookup, 2 for MTP on MoE targets including Qwen4, 7 for MTP with `--draft-tree`, the trained block size for dense targets, 2 for MoE targets) |
 | `--draft-tree N\|auto` | Draft trees of up to N guesses (1–31; 15 recommended) per step, instead of chains. `auto`: KFlash's budget picks each cycle's guesses (up to 31), learning the drafter's calibration and the check's cost as it runs (kept in `~/.cache/ferrum/kflash`); for DFlash2 it also defaults `--draft-block 16` and `--draft-vocab 98304` |
 | `--draft-block N` | DFlash/DFlash2: draft N rows per pass (N−1 guesses deep), wider than the drafter's trained block |
 | `--draft-vocab N` | Draft among the first N token ids only (the check still uses the full vocabulary) |

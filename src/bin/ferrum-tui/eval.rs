@@ -30,10 +30,6 @@ use std::thread::JoinHandle;
 /// hundred tokens, long enough for late near-tie flips to show up.
 pub const CHECK_ITEMS: &str = include_str!("eval/check.jsonl");
 
-/// Questions a drafter may get wrong beyond those it gets right that plain
-/// decoding missed.
-pub const CHECK_SLACK: usize = 1;
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Check {
     Number(f64),
@@ -735,13 +731,17 @@ pub struct Verdict {
 
 impl Verdict {
     pub fn passed(&self) -> bool {
-        self.n > 0 && self.lost <= self.gained + CHECK_SLACK
+        self.n > 0 && self.lost == 0
     }
 }
 
 pub fn compare_answers(base: &[Graded], run: &[Graded]) -> Verdict {
     let mut v = Verdict {
-        n: base.len().min(run.len()),
+        n: if base.len() == run.len() {
+            base.len()
+        } else {
+            0
+        },
         lost: 0,
         gained: 0,
         same: 0,
@@ -785,7 +785,12 @@ impl CheckKey {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs()),
             kv_cache: format!("{kv_cache:?}"),
-            items: fingerprint(CHECK_ITEMS),
+            items: fingerprint(&format!(
+                "{CHECK_ITEMS}{:?}",
+                std::env::current_exe()
+                    .and_then(std::fs::metadata)
+                    .and_then(|m| m.modified())
+            )),
         }
     }
 
@@ -1545,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn verdicts_allow_one_net_loss() {
+    fn verdicts_reject_any_loss_or_incomplete_run() {
         let g = |correct: bool, a: &str| Graded {
             correct,
             answer: Some(a.into()),
@@ -1559,19 +1564,20 @@ mod tests {
             &[g(false, "0"), g(true, "2"), g(false, "9"), g(true, "4")],
         );
         assert_eq!((one.lost, one.same), (1, 3));
-        assert!(one.passed());
+        assert!(!one.passed());
+        assert!(!compare_answers(&base, &base[..3]).passed());
         let two = compare_answers(
             &base,
             &[g(false, "0"), g(false, "0"), g(false, "9"), g(true, "4")],
         );
         assert!(!two.passed());
-        // A loss offset by a gain is noise, not a regression.
+        // Gains cannot cancel losses.
         let swap = compare_answers(
             &base,
             &[g(false, "0"), g(false, "0"), g(true, "3"), g(true, "4")],
         );
         assert_eq!((swap.lost, swap.gained), (2, 1));
-        assert!(swap.passed());
+        assert!(!swap.passed());
         assert!(!compare_answers(&[], &[]).passed());
     }
 

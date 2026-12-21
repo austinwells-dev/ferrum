@@ -1,6 +1,9 @@
 //! qwen4exp's n-gram hash embedding ("PLE"): every token gathers one row per
-//! head of a 320M-row table that no Mac holds in memory, so the rows are read
-//! from the file on the host as each token arrives.
+//! head of a table of 160M-320M rows that no Mac holds in memory, so the rows
+//! are read from the file on the host as each token arrives. The table is
+//! IQ4_NL, Q4_1, Q5_1, Q8_0 or BF16, and `FERRUM_PLE_TABLE=PATH` reads it from
+//! another GGUF than the model's own second shard (Unsloth's `engram/`
+//! files, llama.cpp's `--ple`).
 //!
 //! Head `h` of the n-gram of length `n` (2..=ngram) hashes the token and its
 //! `n - 1` predecessors: `mixed = (t₀·m₀) ^ (t₁·m₁) ^ ...` in wrapping u64,
@@ -17,9 +20,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const TABLE: &str = "per_layer_token_embd.weight";
-const IQ4_NL: u32 = 20;
-const IQ4_NL_BLOCK: usize = 18;
+pub(crate) const TABLE: &str = "per_layer_token_embd.weight";
+/// An optional F32 scalar every row is multiplied by (llama.cpp reads it from
+/// any split).
+const TABLE_SCALE: &str = "per_layer_token_embd.scale";
 /// Threads that read a prompt's n-gram rows (SSDs want many reads in flight).
 const GATHER_THREADS: usize = 16;
 const KVALUES: [f32; 16] = [
@@ -62,13 +66,94 @@ pub fn rows(p: &PleConfig, before: &[u32], tokens: &[u32]) -> Vec<u64> {
     out
 }
 
-/// The IQ4_NL table, read a row at a time.
+/// Encodings of the table, with ggml's block layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableFormat {
+    /// 32 values: f16 scale, 16 bytes of codes into `KVALUES`; byte `j`
+    /// holds values `j` (low nibble) and `j + 16` (high).
+    Iq4Nl,
+    /// 32 values: f16 scale, f16 minimum, 16 bytes of nibbles in IQ4_NL's
+    /// order (AtomicChat's single-file Qwen4 GGUFs).
+    Q4_1,
+    /// 32 values: f16 scale, f16 minimum, 32 high bits, 16 bytes of low
+    /// nibbles in IQ4_NL's order.
+    Q5_1,
+    /// 32 values: f16 scale, 32 signed bytes.
+    Q8_0,
+    Bf16,
+}
+
+impl TableFormat {
+    fn from_type(t: u32) -> Option<Self> {
+        match t {
+            20 => Some(Self::Iq4Nl),
+            3 => Some(Self::Q4_1),
+            7 => Some(Self::Q5_1),
+            8 => Some(Self::Q8_0),
+            30 => Some(Self::Bf16),
+            _ => None,
+        }
+    }
+    /// (values, bytes) per block.
+    fn block(self) -> (usize, usize) {
+        match self {
+            Self::Iq4Nl => (32, 18),
+            Self::Q4_1 => (32, 20),
+            Self::Q5_1 => (32, 24),
+            Self::Q8_0 => (32, 34),
+            Self::Bf16 => (1, 2),
+        }
+    }
+    fn decode(self, raw: &[u8], out: &mut [f32]) {
+        let f16 = |b: &[u8]| half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let (n, bytes) = self.block();
+        for (b, v) in raw.chunks_exact(bytes).zip(out.chunks_exact_mut(n)) {
+            match self {
+                Self::Iq4Nl => {
+                    let d = f16(b);
+                    for (j, &q) in b[2..].iter().enumerate() {
+                        v[j] = d * KVALUES[(q & 15) as usize];
+                        v[j + 16] = d * KVALUES[(q >> 4) as usize];
+                    }
+                }
+                Self::Q4_1 => {
+                    let (d, m) = (f16(b), f16(&b[2..]));
+                    for (j, &q) in b[4..].iter().enumerate() {
+                        v[j] = d * (q & 15) as f32 + m;
+                        v[j + 16] = d * (q >> 4) as f32 + m;
+                    }
+                }
+                Self::Q5_1 => {
+                    let (d, m) = (f16(b), f16(&b[2..]));
+                    let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                    for (j, &q) in b[8..].iter().enumerate() {
+                        let lo = (q & 15) as u32 | ((qh >> j) & 1) << 4;
+                        let hi = (q >> 4) as u32 | ((qh >> (j + 16)) & 1) << 4;
+                        v[j] = d * lo as f32 + m;
+                        v[j + 16] = d * hi as f32 + m;
+                    }
+                }
+                Self::Q8_0 => {
+                    let d = f16(b);
+                    for (x, &q) in v.iter_mut().zip(&b[2..]) {
+                        *x = d * (q as i8) as f32;
+                    }
+                }
+                Self::Bf16 => v[0] = half::bf16::from_le_bytes([b[0], b[1]]).to_f32(),
+            }
+        }
+    }
+}
+
+/// The n-gram table, read a row at a time.
 pub struct PleTable {
     file: File,
     base: u64,
+    format: TableFormat,
     row_bytes: usize,
     row_dim: usize,
     rows: u64,
+    scale: f32,
 }
 
 impl PleTable {
@@ -79,7 +164,12 @@ impl PleTable {
             .as_ref()
             .ok_or_else(|| Error::Config("no n-gram embedding".into()))?
             .ple;
-        for candidate in shards(path) {
+        let candidates = match std::env::var_os("FERRUM_PLE_TABLE") {
+            Some(table) => vec![PathBuf::from(table)],
+            None => shards(path),
+        };
+        let scale = table_scale(candidates.iter().chain(&shards(path)))?;
+        for candidate in candidates {
             let file = GgufFile::open_untagged(&candidate)?;
             let Ok(info) = file.tensor(TABLE) else {
                 continue;
@@ -88,31 +178,40 @@ impl PleTable {
                 name: TABLE.into(),
                 message,
             };
-            if info.type_id != IQ4_NL
-                || info.dimensions.len() != 2
+            let format = TableFormat::from_type(info.type_id).ok_or_else(|| {
+                bad(format!(
+                    "type {} is not one of IQ4_NL, Q4_1, Q5_1, Q8_0 or BF16",
+                    info.type_id
+                ))
+            })?;
+            let (block_values, block_bytes) = format.block();
+            if info.dimensions.len() != 2
                 || info.dimensions[0] != p.row_dim
+                || !p.row_dim.is_multiple_of(block_values)
             {
                 return Err(bad(format!(
-                    "expected IQ4_NL rows of {}, found type {} dims {:?}",
-                    p.row_dim, info.type_id, info.dimensions
+                    "expected rows of {}, found dims {:?}",
+                    p.row_dim, info.dimensions
                 )));
             }
             let rows = info.dimensions[1] as u64;
-            if rows < p.table_rows() || !p.row_dim.is_multiple_of(32) {
+            if rows < p.table_rows() {
                 return Err(bad(format!(
                     "{rows} rows, the heads need {}",
                     p.table_rows()
                 )));
             }
-            let row_bytes = p.row_dim / 32 * IQ4_NL_BLOCK;
+            let row_bytes = p.row_dim / block_values * block_bytes;
             let base = file.tensor_data_offset() + info.offset;
             let file = File::open(&candidate)?;
             return Ok(Self {
                 file,
                 base,
+                format,
                 row_bytes,
                 row_dim: p.row_dim,
                 rows,
+                scale,
             });
         }
         Err(Error::Weight {
@@ -125,11 +224,13 @@ impl PleTable {
     /// rows are thousands of small random reads: they run on several threads.
     pub fn gather(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
         assert_eq!(out.len(), rows.len() * self.row_dim);
-        const PER_THREAD: usize = 256;
-        if rows.len() <= PER_THREAD {
+        // A decode token's 16 rows are 16 SSD reads that mostly miss the page
+        // cache: 1.4 ms in turn, 0.3 ms on a thread each (0.4 with two).
+        let per_thread = if rows.len() <= 64 { 1 } else { 256 };
+        if rows.len() <= per_thread {
             return self.gather_serial(rows, out);
         }
-        let threads = rows.len().div_ceil(PER_THREAD).min(GATHER_THREADS);
+        let threads = rows.len().div_ceil(per_thread).min(GATHER_THREADS);
         let per = rows.len().div_ceil(threads);
         std::thread::scope(|scope| {
             let jobs: Vec<_> = rows
@@ -150,16 +251,35 @@ impl PleTable {
             }
             self.file
                 .read_exact_at(&mut raw, self.base + r * self.row_bytes as u64)?;
-            for (block, values) in raw.chunks_exact(IQ4_NL_BLOCK).zip(dst.chunks_exact_mut(32)) {
-                let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-                for (j, &q) in block[2..].iter().enumerate() {
-                    values[j] = d * KVALUES[(q & 15) as usize];
-                    values[j + 16] = d * KVALUES[(q >> 4) as usize];
-                }
+            self.format.decode(&raw, dst);
+            if self.scale != 1. {
+                dst.iter_mut().for_each(|v| *v *= self.scale);
             }
         }
         Ok(())
     }
+}
+
+/// `TABLE_SCALE` from the first of `paths` that holds it, else 1.
+fn table_scale<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Result<f32> {
+    for path in paths {
+        let Ok(file) = GgufFile::open_untagged(path) else {
+            continue;
+        };
+        let Ok(info) = file.tensor(TABLE_SCALE) else {
+            continue;
+        };
+        if info.type_id != 0 || info.byte_len != 4 {
+            return Err(Error::Weight {
+                name: TABLE_SCALE.into(),
+                message: "expected one F32 value".into(),
+            });
+        }
+        let mut b = [0u8; 4];
+        File::open(path)?.read_exact_at(&mut b, file.tensor_data_offset() + info.offset)?;
+        return Ok(f32::from_le_bytes(b));
+    }
+    Ok(1.)
 }
 
 /// `path` first, then the other shards of a `-NNNNN-of-MMMMM.gguf` split.
@@ -222,6 +342,52 @@ mod tests {
         let mut pieces = rows(&p, &[], &[3, 4]);
         pieces.extend(rows(&p, &[3, 4], &[5, 6]));
         assert_eq!(whole, pieces);
+    }
+
+    /// Decoders against ggml's `dequantize_row_*`, written out by hand.
+    #[test]
+    fn table_formats_decode_like_ggml() {
+        let h = |v: f32| half::f16::from_f32(v).to_le_bytes();
+        // Q8_0: d = 0.5, q = -3, 0, 7, ...
+        let mut q8 = h(0.5).to_vec();
+        q8.extend((0..32).map(|i| ((i as i8) - 3) as u8));
+        let mut out = [0f32; 32];
+        TableFormat::Q8_0.decode(&q8, &mut out);
+        assert_eq!(out[0], -1.5);
+        assert_eq!(out[31], 14.0);
+        // Q5_1: d = 2, m = -1; element j = low nibble j | qh bit j,
+        // element j + 16 = high nibble j | qh bit j + 16.
+        let mut q5 = h(2.).to_vec();
+        q5.extend(h(-1.));
+        q5.extend((1u32 | 1 << 17).to_le_bytes());
+        q5.extend((0..16).map(|j| (j as u8) | (((15 - j) as u8) << 4)));
+        TableFormat::Q5_1.decode(&q5, &mut out);
+        assert_eq!(out[0], 2. * 16. - 1.); // 0 | 16
+        assert_eq!(out[1], 2. * 1. - 1.);
+        assert_eq!(out[16], 2. * 15. - 1.);
+        assert_eq!(out[17], 2. * (14. + 16.) - 1.);
+        // Q4_1: d = 2, m = -1; byte j holds j (low) and j + 16 (high).
+        let mut q4 = h(2.).to_vec();
+        q4.extend(h(-1.));
+        q4.extend((0..16).map(|j| (j as u8) | (((15 - j) as u8) << 4)));
+        TableFormat::Q4_1.decode(&q4, &mut out);
+        assert_eq!(out[0], -1.);
+        assert_eq!(out[15], 2. * 15. - 1.);
+        assert_eq!(out[16], 2. * 15. - 1.);
+        assert_eq!(out[31], -1.);
+        // IQ4_NL: byte j holds j (low) and j + 16 (high).
+        let mut iq = h(1.).to_vec();
+        iq.extend((0..16).map(|j| (j as u8) | (((15 - j) as u8) << 4)));
+        TableFormat::Iq4Nl.decode(&iq, &mut out);
+        assert_eq!(out[0], KVALUES[0]);
+        assert_eq!(out[16], KVALUES[15]);
+        // BF16.
+        let bf: Vec<u8> = [1.5f32, -2.]
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        TableFormat::Bf16.decode(&bf, &mut out[..2]);
+        assert_eq!(&out[..2], &[1.5, -2.]);
     }
 
     #[test]

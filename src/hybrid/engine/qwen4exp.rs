@@ -11,7 +11,10 @@
 //! and averages the streams; `write` adds the sublayer output to stream `s`
 //! scaled by `2 sigmoid(inject_s / streams)`.
 use super::*;
-use crate::hybrid::{ple, weights::HcWeights, weights::PleWeights};
+use crate::hybrid::{
+    ple,
+    weights::{HcWeights, MtpWeights, PleWeights},
+};
 
 pub(crate) struct HcScratch {
     res: Tensor,
@@ -61,6 +64,25 @@ impl HcScratch {
         .map(|t| page(t.byte_size()))
         .sum()
     }
+}
+
+/// `dst[0..m] = src[0..m]`, rows of `width`.
+fn copy_wide(d: &MetalDevice, src: &Tensor, dst: &Tensor, m: usize, width: usize) -> Result<()> {
+    d.dispatch_hybrid(
+        "h_copy_rows",
+        &[src.binding()],
+        &[dst.binding()],
+        &Params::default()
+            .u(m)?
+            .u(width)?
+            .u(width)?
+            .u(width)?
+            .u(0)?
+            .0,
+        [(m * width).div_ceil(256), 1, 1],
+        [256, 1, 1],
+        0,
+    )
 }
 
 /// Width of the n-gram conv input of one row (zero without hyper-connections).
@@ -144,6 +166,22 @@ impl HybridModel {
             }
             _ => None,
         };
+        if let Some(emb) = &emb {
+            self.dump_named(d, "ple_embd", emb)?;
+        }
+        // Sparse attention once a row sees more blocks than it keeps. Block
+        // keys at or past `pos` were pooled from rows this forward replaces.
+        let ix = q.indexer;
+        let qsa = qsa::QsaPass {
+            sparse: pos + m > qsa::dense_limit(&ix),
+            pooled: state.pooled_blocks.min(pos / ix.block),
+        };
+        if qsa.sparse && rope.tree.is_some() {
+            return Err(Error::Config(format!(
+                "a draft-tree verify past {} positions needs tree-aware sparse attention",
+                qsa::dense_limit(&ix)
+            )));
+        }
         for (i, layer) in self.weights.layers.iter().enumerate() {
             let pair = layer
                 .hc
@@ -155,10 +193,39 @@ impl HybridModel {
                     _ => None,
                 };
                 self.ple_add(d, hs, p, state, emb, &res, m, tape)?;
+                self.dump(d, "ple_gated_value", i, &rows(&hs.gated, 0, m, wide)?)?;
             }
-            self.hc_mix(d, hs, &pair[0], &res, xn, m)?;
+            self.hc_mix(d, hs, &pair[0], &res, xn, m, Some(i))?;
+            self.dump(d, "hc_mixed", i, &rows(xn, 0, m, h)?)?;
             match &layer.mixer {
-                Mixer::Attention(a) => self.attention(d, s, a, state, i, xn, mix, m, pos, rope)?,
+                Mixer::Attention(a) => {
+                    let sparse = match &a.indexer {
+                        Some(w) => {
+                            self.qsa_select(d, s, w, state, i, xn, m, pos, rope, qsa)?;
+                            qsa.sparse
+                        }
+                        None => false,
+                    };
+                    let (Some(kc), Some(vc)) = (&state.k[i], &state.v[i]) else {
+                        return Err(Error::Config("attention layer without a K/V cache".into()));
+                    };
+                    self.attention_with(
+                        d,
+                        s,
+                        a,
+                        kc,
+                        vc,
+                        state.ring[i],
+                        i,
+                        xn,
+                        mix,
+                        m,
+                        pos,
+                        rope,
+                        sparse,
+                    )?;
+                    self.dump(d, "attn_output", i, &rows(mix, 0, m, h)?)?;
+                }
                 Mixer::Delta(w) => {
                     let tape = match (verify, spec) {
                         (true, Some(sp)) => {
@@ -167,7 +234,8 @@ impl HybridModel {
                         }
                         _ => None,
                     };
-                    self.delta(d, s, w, state, i, xn, mix, m, tape, None)?
+                    self.delta(d, s, w, state, i, xn, mix, m, tape, None)?;
+                    self.dump(d, "linear_attn_out", i, &rows(mix, 0, m, h)?)?;
                 }
                 Mixer::ShortConv(_) => {
                     return Err(Error::Config(
@@ -176,13 +244,17 @@ impl HybridModel {
                 }
             }
             self.hc_write(d, hs, mix, &res, m)?;
-            self.hc_mix(d, hs, &pair[1], &res, xn, m)?;
+            self.dump(d, "hc_combine", i, &res)?;
+            self.hc_mix(d, hs, &pair[1], &res, xn, m, Some(i))?;
+            self.dump(d, "hc_mixed", i, &rows(xn, 0, m, h)?)?;
             match &layer.ffn {
                 Ffn::Moe(f) => self.moe_ffn(d, s, f, Some(i), xn, mix, m)?,
                 Ffn::Dense(f) => self.dense_ffn(d, s, f, xn, mix, m)?,
             }
+            self.dump(d, "ffn_out", i, &rows(mix, 0, m, h)?)?;
             self.hc_write(d, hs, mix, &res, m)?;
-            self.dump(d, "l_out", i, &res)?;
+            self.dump(d, "hc_combine", i, &res)?;
+            self.dump(d, "l_last", i, &res)?;
             // Drafters read the mean of the streams a layer leaves.
             if let Some(sp) = spec
                 && let Some(features) = &sp.features
@@ -201,20 +273,29 @@ impl HybridModel {
                 self.capture(d, &mean, features, column, m)?;
             }
         }
-        let head = self.weights.hc_head.as_ref().expect("head mixer");
-        self.hc_mix(d, hs, head, &res, xn, m)?;
+        // MTP reads the residual before the head's mix (llama.cpp's `h_nextn`).
         if let Some(hidden) = spec.and_then(|sp| sp.hidden.as_ref()) {
-            self.capture(d, xn, hidden, 0, m)?;
+            copy_wide(d, &res, hidden, m, wide)?;
         }
+        let head = self.weights.hc_head.as_ref().expect("head mixer");
+        self.hc_mix(d, hs, head, &res, xn, m, None)?;
+        self.dump_named(d, "result_norm", &rows(xn, 0, m, h)?)?;
         match verify {
             // `commit` appends the accepted ones.
             true => state.ple_pending = tokens.to_vec(),
             false => state.push_ple_tokens(tokens),
         }
+        // A verify's rows may not be kept: its block keys are not trusted.
+        state.pooled_blocks = match qsa.sparse && !verify {
+            true => (pos + m) / ix.block,
+            false => qsa.pooled,
+        };
         Ok(())
     }
 
     /// `out = mix(res, w)`; `hs.inject` takes the write weights when `w` has them.
+    /// `layer` names the dumps (`None`: the head's mix).
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix(
         &self,
         d: &MetalDevice,
@@ -223,11 +304,16 @@ impl HybridModel {
         res: &Tensor,
         out: &Tensor,
         m: usize,
+        layer: Option<usize>,
     ) -> Result<()> {
         let c = &self.config;
         let q = c.qwen4exp.as_ref().expect("hyper-connection geometry");
         let (h, streams) = (c.hidden, q.hc_streams);
         let wide = streams * h;
+        let name = |n: &str| match layer {
+            Some(l) => format!("{n}-{l}"),
+            None => n.to_string(),
+        };
         let xn = rows(&hs.xn, 0, m, wide)?;
         let lo = rows(&hs.lo, 0, m, q.hc_low_rank)?;
         let gate = rows(&hs.gate, 0, m, wide)?;
@@ -245,6 +331,7 @@ impl HybridModel {
             [256, 1, 1],
             0,
         )?;
+        self.dump_named(d, &name("hc_norm"), &xn)?;
         Self::project(d, &w.down, &xn, m, &lo)?;
         let n = m * q.hc_low_rank;
         d.dispatch_hybrid(
@@ -257,6 +344,7 @@ impl HybridModel {
             0,
         )?;
         Self::project(d, &w.up, &lo, m, &gate)?;
+        self.dump_named(d, &name("hc_gate"), &gate)?;
         d.dispatch_hybrid(
             "h_hc_mix",
             &[xn.binding(), gate.binding()],
@@ -267,7 +355,9 @@ impl HybridModel {
             0,
         )?;
         if let Some(inject) = &w.inject {
-            Self::project(d, inject, &xn, m, &rows(&hs.inject, 0, m, streams)?)?;
+            let out = rows(&hs.inject, 0, m, streams)?;
+            Self::project(d, inject, &xn, m, &out)?;
+            self.dump_named(d, &name("hc_inject"), &out)?;
         }
         Ok(())
     }
@@ -394,5 +484,114 @@ pub(crate) fn ple_tape_bytes(c: &HybridConfig, rows: usize) -> usize {
     match &c.qwen4exp {
         Some(q) if !q.ple.layers.is_empty() => page(rows * q.hc_streams * c.hidden * 4),
         _ => 0,
+    }
+}
+
+impl HybridModel {
+    /// The qwen4exp MTP block over `m` rows at `pos`: token ids `ids` and
+    /// residuals `h` (`[m, streams × hidden]`, the target's or the previous
+    /// draft step's), attending to `k`/`v`. Per stream, `eh_proj` maps
+    /// `[enorm(e) ; hnorm(h_s)]` to a new residual (built in `cat`, `[m ×
+    /// streams, 2 × hidden]`); the hyper-connection mixes run attention and
+    /// the block's experts on it. Returns the head's input (`[m, hidden]`)
+    /// and the residual the next step reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mtp_hc_block(
+        &self,
+        d: &MetalDevice,
+        s: &Scratch,
+        w: &MtpWeights,
+        ids: &Tensor,
+        h: &Tensor,
+        cat: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        pos: usize,
+        m: usize,
+        rope: &RopePlan,
+    ) -> Result<(Tensor, Tensor)> {
+        let c = &self.config;
+        let q = c.qwen4exp.as_ref().expect("hyper-connection geometry");
+        let mix_w = w.hc.as_ref().expect("a hyper-connection MTP block");
+        let hs = s.hc.as_ref().expect("hyper-connection scratch");
+        let (hd, streams) = (c.hidden, q.hc_streams);
+        let wide = streams * hd;
+        let x0 = rows(&s.x[0], 0, m, hd)?;
+        let xn = rows(&s.xn, 0, m, hd)?;
+        let mix = rows(&s.mix, 0, m, hd)?;
+        let hn = rows(&hs.xn, 0, m, wide)?;
+        let res = rows(&hs.res, 0, m, wide)?;
+        Self::get_rows(d, &self.weights.embedding, ids, &x0)?;
+        self.rmsnorm(d, &x0, &w.enorm, &xn, m)?;
+        d.dispatch_hybrid(
+            "h_group_rmsnorm",
+            &[h.binding(), w.hnorm.binding()],
+            &[hn.binding()],
+            &Params::default()
+                .u(hd)?
+                .f(c.eps)
+                .u(m * streams)?
+                .u(streams)?
+                .0,
+            [m * streams, 1, 1],
+            [256, 1, 1],
+            0,
+        )?;
+        // Row (t, s) of `cat` is [e_t ; hnorm(h_t)_s].
+        let cat = rows(cat, 0, m * streams, 2 * hd)?;
+        for st in 0..streams {
+            for (src, src_stride, at) in [
+                (&xn, hd, 0),
+                (&hn.view(st * hd, [(m - 1) * wide + hd])?, wide, hd),
+            ] {
+                d.dispatch_hybrid(
+                    "h_copy_rows",
+                    &[src.binding()],
+                    &[cat.binding()],
+                    &Params::default()
+                        .u(m)?
+                        .u(hd)?
+                        .u(src_stride)?
+                        .u(streams * 2 * hd)?
+                        .u(st * 2 * hd + at)?
+                        .0,
+                    [(m * hd).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                )?;
+            }
+        }
+        Self::project(
+            d,
+            &w.eh_proj,
+            &cat,
+            m * streams,
+            &res.view(0, [m * streams, hd])?,
+        )?;
+        self.hc_mix(d, hs, &mix_w.attn, &res, &xn, m, None)?;
+        self.attention_with(
+            d,
+            s,
+            &w.attention,
+            k,
+            v,
+            0,
+            c.layers,
+            &xn,
+            &mix,
+            m,
+            pos,
+            rope,
+            false,
+        )?;
+        self.hc_write(d, hs, &mix, &res, m)?;
+        self.hc_mix(d, hs, &mix_w.ffn, &res, &xn, m, None)?;
+        match &w.ffn {
+            Ffn::Moe(f) => self.moe_ffn(d, s, f, None, &xn, &mix, m)?,
+            Ffn::Dense(f) => self.dense_ffn(d, s, f, &xn, &mix, m)?,
+        }
+        self.hc_write(d, hs, &mix, &res, m)?;
+        self.hc_mix(d, hs, &mix_w.head, &res, &xn, m, None)?;
+        Ok((xn, res))
     }
 }

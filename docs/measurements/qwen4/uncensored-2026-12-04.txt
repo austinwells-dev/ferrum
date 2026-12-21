@@ -1,0 +1,35 @@
+# AtomicChat Qwen4-35B-A3B-Uncensored-AD-IQ4_XS on Ferrum, 2026-12-04
+machine: Apple M5, 32 GB, on battery (65% -> 62%), battery guard at 41%
+model: AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf
+  (35,430,220,064 bytes, sha256 b67d10ea4ec58280bf634092cd95f41dd3ae76c2cafde725998525240286f30b,
+  downloaded 2026-12-04 before the card's announced re-quantization)
+  One file: the n-gram table per_layer_token_embd is Q4_1 (160,003,584 rows of 128) in the same file;
+  experts mix Q5_K layers with IQ4_XS gate/up + Q4_K down layers; blk.40 (MTP) is included.
+branch: feat/qwen4-35b, this commit
+
+## Before
+TUI: "unsupported quant Q4_1"; the engine refused type 3 for the table, and the planner counted the
+table (11.9 GiB) as resident weights, so it chose expert streaming, which refuses mixed expert sizes.
+
+## After
+hybrid_plan: weights 20.22 GiB (experts 17.34), auto context 96,512 (f16 K/V), 173,312 (q8)
+ferrum hybrid --model M --raw --prompt hi:
+measured: weights+scratch 21018 MiB (predicted 21020), state 2307 MiB (predicted 2308)
+
+ferrum-cli --model M --mmproj none --no-think --temperature 0 --max-tokens 120 --draft mtp --prompt
+"In three sentences: what is the capital of France, and why is it famous?"
+speculative decoding: mtp (2 drafts per step, 1.02 GiB)
+Paris, the capital of France, is famous for its iconic landmarks such as the Eiffel Tower, the Louvre,
+and Notre-Dame Cathedral. [...]
+[prompt 40 tokens (0 reused), prefill 147 tok/s; 87 generated at 43.1 tok/s; stop Eos; speculative acceptance 2.29 (49 of 76 drafts)]
+
+## hybrid_spec M --drafter mtp --prompts 3 --tokens 192 --baseline
+prompt 0: baseline 192 tokens, 32.2 tok/s
+prompt 0 chain: 192 tokens, 45.8 tok/s, acceptance 2.06 (93 steps), identical
+prompt 1: baseline 192 tokens, 31.3 tok/s
+prompt 1 chain: 192 tokens, 51.1 tok/s, acceptance 2.46 (78 steps), identical
+prompt 2: baseline 192 tokens, 30.6 tok/s
+prompt 2 chain: 192 tokens, 40.7 tok/s, acceptance 2.08 (92 steps), identical
+
+baseline: 31.34 tok/s
+chain: 45.50 tok/s, acceptance length 2.186, 2.0 drafts/step, draft 4.0 ms/step, verify 42.4 ms/step, accepted by depth 81% 38%, speedup 1.45x, greedy mismatches 0
