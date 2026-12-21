@@ -397,17 +397,19 @@ fn text_encoder_q4_0_error_is_bounded() {
 }
 
 /// A Qwen3-VL GGUF at `FERRUM_TEXT_GGUF` (the Unsloth UD-Q4_K_XL one is the
-/// reference case). Its 4-bit layers put it about 27% from either dump
-/// (docs/measurements/image-gen); the bound is Q4_0 quantized on load, so a
-/// misnamed or misread tensor (near 100%) fails and so does any file that
-/// does worse than plain four-bit.
+/// reference case).
+/// The recorded 4-bit errors exceed the original precision-specific bounds.
+/// Keep this visible until parity is established with the same weights.
 #[test]
 #[ignore = "needs the Turbo checkpoint, a tools/imgref dump and FERRUM_TEXT_GGUF"]
 fn text_encoder_gguf_error_is_bounded() {
     let path = dir("FERRUM_TEXT_GGUF");
     let rel = encoder_error_from(None, Some(&path));
     eprintln!("GGUF prompt embedding error {rel}");
-    assert!(rel < 0.34, "GGUF prompt embedding error {rel}");
+    assert!(
+        rel < bound(&meta(), 0.12, 0.1),
+        "GGUF prompt embedding error {rel}"
+    );
 }
 
 #[test]

@@ -1114,7 +1114,7 @@ impl App {
             ("✓", "same as plain decoding, token for token", GOOD),
             (
                 "≈✓",
-                "a near-tie flipped after 25% matched; kept plain decoding's right answers on the math check",
+                "tokens differed after 25% matched, math check passed, ineligible",
                 GOOD,
             ),
             ("≈✗", "the same, but lost answers: not recommended", BAD),

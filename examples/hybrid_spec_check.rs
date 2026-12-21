@@ -11,9 +11,7 @@
 //!    forwards: next-token logits after `commit(n)` versus after forwarding
 //!    the same `n` tokens.
 //!
-//! Greedy speculative output must match the reference except at near-ties,
-//! where single-row and multi-row kernels may round differently; any
-//! divergence is reported with the reference logit margin at that position.
+//! Even near-tie flips fail. Report the reference logit margin to diagnose them.
 use ferrum::{
     MetalDevice, Result,
     hybrid::{self, HybridState, Output, Produced, RowOutput, RowsProduced, SpecGeometry},
@@ -121,6 +119,8 @@ fn main() -> Result<()> {
         accepted_total += accepted;
     }
     out.truncate(n_new);
+    assert_eq!(out.len(), reference.len());
+    let mut valid = true;
     let first_diff = out.iter().zip(&reference).position(|(a, b)| a != b);
     println!(
         "{steps} verify steps, {:.2} tokens/step, {corruptions} corrupted blocks",
@@ -148,12 +148,16 @@ fn main() -> Result<()> {
         let mut b = HybridState::new(&d, &model.config, capacity, model.max_forward_rows())?;
         model.forward(&d, &mut b, &prompt, Output::None)?;
         let (mut worst, mut kl_max) = (0f32, 0f64);
+        valid &= wide.len() == rows;
         for (i, row) in wide.iter().enumerate() {
             let Produced::Logits(single) =
                 model.forward(&d, &mut b, &[reference[i]], Output::Logits)?
             else {
                 unreachable!()
             };
+            valid &= row.len() == single.len()
+                && row.iter().chain(&single).all(|v| v.is_finite())
+                && top2(row).0 == top2(&single).0;
             worst = worst.max(
                 row.iter()
                     .zip(&single)
@@ -192,6 +196,14 @@ fn main() -> Result<()> {
         top2(&la).0,
         top2(&lb).0
     );
+    if !valid
+        || first_diff.is_some()
+        || la.len() != lb.len()
+        || !la.iter().chain(&lb).all(|v| v.is_finite())
+        || top2(&la).0 != top2(&lb).0
+    {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

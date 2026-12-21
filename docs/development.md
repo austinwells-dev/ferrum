@@ -89,6 +89,8 @@ FERRUM_QWEN_MODEL=/path/to/checkpoint MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 
 
 ### Probes and benchmarks
 
+`hybrid_layer_check` requires nonempty coverage and matching shapes, finite values and the requested minimum cosine. Use a reference filter for the tensors emitted by both engines or explicitly exclude prefixes with `--skip`. Reference logits also require exact top-1 agreement, including in decode mode. `hybrid_spec_check` fails on greedy divergence, nonfinite verify or replay logits and top-1 disagreements.
+
 ```sh
 cargo run --release --features legacy-engine --example qwen_probe -- /path/to/checkpoint --diagnostic-f32
 python3 tools/check_phase4_probe.py
@@ -103,7 +105,7 @@ The chat runtime has one end-to-end test on a real model (`src/hybrid/e2e_tests.
 FERRUM_TEST_MODEL=/path/to/model.gguf cargo test --release --lib e2e -- --ignored
 ```
 
-To check that a drafter (or a kernel change) keeps plain decoding's answers, run the benchmark's `≈` answer check headless. It asks the 30 bundled math questions with and without the drafter and fails if the drafter loses more than one net answer:
+To check that a drafter (or a kernel change) keeps plain decoding's answers, run the benchmark's `≈` answer check headless. It asks the 30 bundled math questions with and without the drafter and fails if the drafter loses any correct baseline answer or the result lengths differ:
 
 ```sh
 FERRUM_CHECK_MODEL=/path/to/model.gguf FERRUM_CHECK_DRAFTER=/path/to/drafter \

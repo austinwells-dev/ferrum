@@ -156,13 +156,13 @@ The Bench tab measures a model on *this* Mac. Every measure uses the same frame:
 
 1. Pick a model. The tab lists plain decoding, the model's MTP head (if the GGUF has a usable one) and every compatible drafter it can find. Compatibility is checked by hidden size, layer count and vocabulary.
 2. Each drafter is loaded once, and its draft depth is swept (`quick` tries a few depths, `full` tries every depth). The tab measures greedy decode speed on three prompts (code, prose and structured data) and the mean number of tokens accepted per verify step. On dense models, the MTP head and every drafter model then try two **draft trees**, each on its own load: a tree of up to 15 guesses (`T15` in the table), and KFlash's learned budget (`auto`, which for DFlash2 also drafts a 16-row block over a reduced draft vocabulary). KFlash learns this Mac's costs and the drafter's calibration as it runs and keeps them in `~/.cache/ferrum/kflash`, so its first benchmark spends some cycles exploring. A tree wins only when it is faster: on a near tie the chain is recommended. MoE models and Flint skip the trees: each tree row routes to its own experts, so trees check slower than plain decoding there, and the wide check's rounding drifts from it. LFM3 and Inkling 2 skip them too, because a tree row would need its parent's short-conv window. Inkling 2 takes prompt lookup and its own DSpark GGUF (`dspark-Inkling-2-Mini-Q8_0.gguf`, found when it sits beside the model); other drafter models are listed as not fitting it.
-3. Every run's output is compared with plain decoding. Rows that match are marked `✓`. Rows whose text differs early are marked `≠` and are never recommended. Rows marked `≈` matched for at least the first 25% of every answer before a near-tie flipped (batched verification rounds slightly differently).
-4. If a `≈` row would beat every exact row, the tab first asks it 30 bundled math questions, and plain decoding the same questions (its answers are cached per model in `~/.config/ferrum/answer-check.json`). The row is marked `≈✓` and may be recommended if it gets at most one more question wrong than plain decoding, after subtracting questions only it got right. Otherwise it is marked `≈✗`. Rows marked `≈?` were not checked and are not recommended. Checks run fastest row first and stop at the first pass.
+3. Decode speed counts tokens after the first, which prefill produces. Only rows that reproduce all three plain runs token for token (`✓`) can replace plain decoding. A missing baseline prevents a recommendation. Earlier results in `bench.json` are left untouched.
+4. Divergent rows are marked `≠` or, if the first 25% of each answer matched, `≈`. Faster `≈` rows get a diagnostic check on 30 bundled math questions until one passes. A pass (`≈✓`) requires retaining every correct baseline answer. Neither a pass nor gains on other questions override a token mismatch. Plain answers are cached in `~/.config/ferrum/answer-check.json` and invalidated when the executable modification time changes.
 5. An optional stage also sweeps the prefill chunk size.
 
 In Chat, Agents and Serve settings, *Draft tree* (`off`, `auto`, `15`, `8`), *Draft block* and *Draft vocabulary* set the same options by hand (`--draft-tree`, `--draft-block`, `--draft-vocab`).
 
-Results are ranked by speedup over plain decoding and remembered per machine and model in `~/.config/ferrum/bench.json`. Press `s` to save the winner as a Chat/Agents favorite, or `v` to save it as a Serve favorite (including the chunk size).
+Results are ranked by speedup over plain decoding and remembered per machine and model in `~/.config/ferrum/bench-v2.json`. Press `s` to save the winner as a Chat/Agents favorite, or `v` to save it as a Serve favorite (including the chunk size).
 
 ### Measuring intelligence
 
@@ -190,7 +190,7 @@ Each answer gets a token budget after any thinking. Instructions that ask for a 
 
 - *Questions*: `quick` asks the first 15 questions of each set (105 in all) and **predicts** the full score with a 95% range (shown as `~62% ±9`). `full` asks all of them and gives the **actual** score.
 - *Thinking*: `off` (the default), or on with a reasoning budget per question. Thinking usually raises the score a lot and makes the run several times longer, so results with and without it are kept apart.
-- *Drafter*: `off` uses plain decoding. `tuned` uses the drafter this Mac's speed benchmark recommended for the model, which is faster and gives the same answers up to near-tie flips.
+- *Drafter*: `off` uses plain decoding. `tuned` uses the drafter this Mac's speed benchmark recommended for the model, which must reproduce plain decoding on the speed prompts.
 
 The score is the mean of the seven category scores. Complete runs are saved in `~/.config/ferrum/eval.json`, the newest per model, question files and setup. Previous results for the model are listed under the options. A stopped run is shown but not saved.
 

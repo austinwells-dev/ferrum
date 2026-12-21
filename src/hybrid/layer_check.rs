@@ -44,6 +44,10 @@ pub fn read_values(dir: &Path, e: &Entry) -> Result<Vec<f32>> {
     let path = dir.join(&e.file);
     let bytes =
         std::fs::read(&path).map_err(|err| Error::Config(format!("{}: {err}", path.display())))?;
+    let expected = e.dims.iter().try_fold(4usize, |n, &d| n.checked_mul(d));
+    if bytes.is_empty() || expected != Some(bytes.len()) {
+        return Err(Error::Config(format!("invalid tensor size for {}", e.name)));
+    }
     Ok(bytes
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -57,7 +61,7 @@ pub struct Agreement {
     /// ||ours - reference|| / ||reference||.
     pub rel_l2: f64,
     pub max_abs: f64,
-    /// Elements that are not finite in ours.
+    /// Nonfinite pairs.
     pub non_finite: usize,
 }
 
@@ -65,7 +69,7 @@ pub fn agreement(ours: &[f32], reference: &[f32]) -> Agreement {
     let (mut dot, mut na, mut nb, mut diff, mut max_abs) = (0f64, 0f64, 0f64, 0f64, 0f64);
     let mut non_finite = 0;
     for (&a, &b) in ours.iter().zip(reference) {
-        if !a.is_finite() {
+        if !a.is_finite() || !b.is_finite() {
             non_finite += 1;
             continue;
         }
@@ -99,23 +103,21 @@ pub struct Row {
     pub name: String,
     /// `None` when ours has no tensor of that name.
     pub agreement: Option<Agreement>,
-    /// The element counts differ (a layout or geometry mismatch).
+    /// Element counts when the shapes differ.
     pub size_mismatch: Option<(usize, usize)>,
 }
 
 impl Row {
-    /// Within `min_cosine`, finite, same size. Missing tensors pass: what is
-    /// compared is what both sides dump.
+    /// Within `min_cosine`, finite, same shape and present.
     pub fn passes(&self, min_cosine: f64) -> bool {
         self.size_mismatch.is_none()
             && self
                 .agreement
-                .is_none_or(|a| a.non_finite == 0 && a.cosine >= min_cosine)
+                .is_some_and(|a| a.non_finite == 0 && a.cosine >= min_cosine)
     }
 }
 
-/// Compare every tensor of the reference index, in its order, that `ours`
-/// also has. Names that match `skip` are left out.
+/// Compare in reference order, preserving missing entries unless explicitly skipped.
 pub fn compare_dirs(
     ours: &Path,
     reference: &Path,
@@ -138,11 +140,31 @@ pub fn compare_dirs(
         let (a, b) = (read_values(ours, o)?, read_values(reference, &r)?);
         rows.push(Row {
             name: r.name,
-            size_mismatch: (a.len() != b.len()).then_some((a.len(), b.len())),
+            size_mismatch: (o.dims != r.dims).then_some((a.len(), b.len())),
             agreement: Some(agreement(&a, &b)),
         });
     }
+    if rows.is_empty() {
+        return Err(Error::Config("no tensors selected".into()));
+    }
     Ok(rows)
+}
+
+/// Check each position independently so a long prompt cannot mask one bad row.
+pub fn logits_pass(ours: &[f32], reference: &[f32], vocab: usize, min_cosine: f64) -> bool {
+    vocab > 0
+        && !ours.is_empty()
+        && ours.len() == reference.len()
+        && ours.len().is_multiple_of(vocab)
+        && ours
+            .chunks_exact(vocab)
+            .zip(reference.chunks_exact(vocab))
+            .all(|(a, b)| {
+                let stats = agreement(a, b);
+                stats.non_finite == 0
+                    && stats.cosine >= min_cosine
+                    && top1_agreement(a, b, vocab) == (1, 1)
+            })
 }
 
 /// Positions (rows of `vocab` logits) whose arg-max agrees.
@@ -191,6 +213,7 @@ mod tests {
         assert!((a.rel_l2 - 2f64.sqrt()).abs() < 1e-12);
         let a = agreement(&[f32::NAN, 1.], &[1., 1.]);
         assert_eq!(a.non_finite, 1);
+        assert_eq!(agreement(&[0.], &[f32::NAN]).non_finite, 1);
     }
 
     #[test]
@@ -224,10 +247,27 @@ mod tests {
         assert!(!rows[0].passes(0.99));
         assert!(rows[1].passes(0.99));
         assert!(!rows[2].passes(0.99));
-        assert!(rows[3].agreement.is_none() && rows[3].passes(0.99));
+        assert!(rows[3].agreement.is_none() && !rows[3].passes(0.99));
         let skipped = compare_dirs(&ours, &reference, &|n| n.starts_with("l_last")).unwrap();
         assert_eq!(skipped.len(), 3);
+        assert!(compare_dirs(&ours, &reference, &|_| true).is_err());
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn logits_require_complete_finite_rows_and_identical_winners() {
+        let r = [1., 0., 1., 0.9999];
+        assert!(logits_pass(&r, &r, 2, 0.999));
+        for bad in [
+            &[][..],
+            &r[..2],
+            &[1., 0., 0.9999, 1.],
+            &[1., 0., 1., -1.],
+            &[f32::NAN, 0., 1., 0.9999],
+        ] {
+            assert!(!logits_pass(bad, &r, 2, 0.999));
+        }
+        assert!(!logits_pass(&[], &[], 2, 0.999));
     }
 
     #[test]

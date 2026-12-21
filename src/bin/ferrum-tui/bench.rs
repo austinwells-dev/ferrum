@@ -3,8 +3,8 @@
 //! with `Session::depth_cap`, then MTP and drafter models also try draft trees
 //! (a fixed tree of 15 guesses, and KFlash's learned budget); every run is greedy, so a correct speculative
 //! run reproduces the no-drafter output, up to near-tie flips from batched
-//! verification (see [`Match`]). Near-tie rows that would win are then
-//! asked the answer-check questions ([`eval`]) before they are recommended.
+//! verification (see [`Match`]). Only exact rows can win. The answer check
+//! ([`eval`]) diagnoses fast rows with late mismatches.
 use crate::eval::{self, Verdict};
 use crate::*;
 use ferrum::hybrid::{
@@ -294,15 +294,12 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Match {
     Exact,
-    /// Diverged, but only after `CLOSE_PREFIX` of every answer matched: a
-    /// near-tie flip from batched verification rounding, not a broken drafter
-    /// (which goes wrong within the first few tokens).
+    /// Diverged after matching at least `CLOSE_PREFIX` of each answer.
     Close,
     Differs,
 }
 
-/// Share of each baseline answer that must match before a divergence counts
-/// as numerical noise.
+/// Share of each baseline answer that must match to qualify for diagnostic questions.
 pub const CLOSE_PREFIX: f64 = 0.25;
 
 /// Compares per-prompt token ids with the baseline's.
@@ -640,7 +637,11 @@ fn measure(
     for (name, prompt) in PROMPTS {
         send(Event::Stage(format!("{} · {shape} · {name}", cand.label())));
         let s = generate(rt, prompt, plan.tokens, None, stop)?;
-        per_prompt.push(s.tokens as f64 / s.decode);
+        // Prefill produced the first token before the decode clock started.
+        if s.tokens < 2 {
+            return Err("no tokens after prefill".into());
+        }
+        per_prompt.push((s.tokens - 1) as f64 / s.decode);
         let st = &rt.session.spec_stats;
         steps += st.steps;
         accepted += st.accepted;
@@ -652,11 +653,14 @@ fn measure(
     if samples.len() < PROMPTS.len() {
         return Ok(None);
     }
-    let tokens: usize = samples.iter().map(|s| s.tokens).sum();
+    let tokens: usize = samples.iter().map(|s| s.tokens.saturating_sub(1)).sum();
     let secs: f64 = samples.iter().map(|s| s.decode).sum();
     let ids: Vec<Vec<u32>> = samples.iter().map(|s| s.ids.clone()).collect();
-    let same = (cand.source != Source::Baseline && !baseline_ids.is_empty())
-        .then(|| compare(baseline_ids, &ids));
+    let same = if cand.source == Source::Baseline {
+        None
+    } else {
+        Some(compare(baseline_ids, &ids))
+    };
     let row = Row {
         cand: ci,
         label: cand.label(),
@@ -798,21 +802,14 @@ pub fn spawn(plan: Plan) -> Result<Running, String> {
 
 // ---- results ----
 
-/// The fastest row whose output matches plain decoding: exactly, or within
-/// tolerance once the answer check passed (other rows are only considered
-/// when nothing matches); on a near tie, a chain over a tree, then the
-/// shallower, cheaper one.
+/// Only an exact match can replace plain decoding. Answer checks on
+/// divergent rows are diagnostics, not proof of token parity.
 pub fn best(rows: &[Row]) -> Option<&Row> {
-    let ok = |r: &&Row| match r.same {
-        Some(Match::Differs) => false,
-        Some(Match::Close) => r.check.as_ref().is_some_and(Verdict::passed),
-        _ => true,
-    };
-    let pool: Vec<&Row> = if rows.iter().any(|r| ok(&r)) {
-        rows.iter().filter(ok).collect()
-    } else {
-        rows.iter().collect()
-    };
+    baseline(rows)?;
+    let pool: Vec<_> = rows
+        .iter()
+        .filter(|r| r.depth.is_none() || r.same == Some(Match::Exact))
+        .collect();
     let top = pool.iter().map(|r| r.tps).fold(0.0, f64::max);
     pool.into_iter()
         .filter(|r| r.tps >= top * 0.99)
@@ -890,7 +887,7 @@ impl Machine {
 }
 
 pub fn results_path() -> PathBuf {
-    home().join(".config/ferrum/bench.json")
+    home().join(".config/ferrum/bench-v2.json")
 }
 
 #[derive(Clone, Debug)]
@@ -983,7 +980,7 @@ mod tests {
             tps,
             accept: depth.map(|_| 2.0),
             per_prompt: vec![tps; 3],
-            same: None,
+            same: depth.map(|_| Match::Exact),
             check: None,
             tokens: 600,
         }
@@ -1039,7 +1036,14 @@ mod tests {
         ok.same = Some(Match::Exact);
         let mixed = vec![row("none", None, 40.0), ok.clone(), off.clone()];
         assert_eq!(best(&mixed).unwrap().depth, Some(2));
-        // A late near-tie flip may win once it keeps its answers.
+        assert!(best(&[off.clone()]).is_none());
+        let mut unverified = ok.clone();
+        unverified.same = None;
+        assert_eq!(
+            best(&[row("none", None, 40.), unverified]).unwrap().depth,
+            None
+        );
+        // Even passing the answer check cannot override a token mismatch.
         let mut close = row("a", Some(6), 90.0);
         close.same = Some(Match::Close);
         let unchecked = vec![
@@ -1073,7 +1077,7 @@ mod tests {
         );
         close.check = Some(verdict(0));
         let tolerant = vec![row("none", None, 40.0), ok, off, close];
-        assert_eq!(best(&tolerant).unwrap().depth, Some(6));
+        assert_eq!(best(&tolerant).unwrap().depth, Some(2));
         let slow = vec![row("none", None, 40.0), row("a", Some(3), 30.0)];
         assert_eq!(
             best(&slow).unwrap().depth,
@@ -1187,8 +1191,8 @@ mod tests {
         }
         let trees: Vec<&Row> = rows.iter().filter(|r| r.tree.is_some()).collect();
         assert_eq!(trees.len(), TREES.len());
-        // Greedy trees reproduce plain decoding (up to near-tie flips).
-        assert!(trees.iter().all(|r| r.same != Some(Match::Differs)));
+        // Require exact greedy replay.
+        assert!(trees.iter().all(|r| r.same == Some(Match::Exact)));
         eprintln!("best: {:?}", best(&rows).and_then(Row::shape));
     }
 
