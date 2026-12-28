@@ -1,0 +1,82 @@
+2026-12-21, Apple M5 32 GB, release. A = experimental 007f842,
+B = aa2e7ea. The base microbenchmark includes B's probe-only bench.rs
+to expose the same projections. Base hybrid_bench built from 678b0d1
+(tree identical to 007f842). All timings use Qwen4-35B-A3B UD-IQ4_XS.
+caffeinate -dims, PHASE7A_PREFLIGHT_IGNORE=dasd, CPU preflight before
+each timing. An earlier incomplete run stopped at failed CPU preflight
+during background video activity and is excluded. The screen lock and
+other GPU clients were not continuously monitored.
+
+Greedy: hybrid_bench MODEL --pp '' --tg 128 --reps 1 with token IDs
+printed for rep 1, seed token 1000. Compared with cmp. SHA-1 below.
+KLD: Homebrew llama-perplexity 1.1.1 -m MODEL -f README.md -c 128
+     --chunks 1 --kl-divergence-base BASE.kld
+     FERRUM_KLD_ROWS=1 hybrid_kld MODEL BASE.kld 1
+One short chunk per model. The dense Qwen3.5 control need not hit this
+narrow Q8 path. The Qwen4 pack uses Q6_K for the repeated HC up matrices
+and Q8_0 for the final HC up matrix.
+Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+     128 /tmp/q8-moe-A.ids
+     128 /tmp/q8-moe-B.ids
+075d6eefdcda49f8e8e86b368ed6e9d11861e846  /tmp/q8-moe-A.ids
+075d6eefdcda49f8e8e86b368ed6e9d11861e846  /tmp/q8-moe-B.ids
+== A
+chunk 0: ppl 1.5188 (llama.cpp 1.4815) mean KLD 0.001943 same top 98.41%
+positions 63; Ferrum PPL 1.5188; llama.cpp PPL 1.4815; mean KLD 0.001943; median 0.000065; p99 0.017322; max 0.017496; same top-1 98.41%; 7.8 s
+== B
+chunk 0: ppl 1.5188 (llama.cpp 1.4815) mean KLD 0.001943 same top 98.41%
+positions 63; Ferrum PPL 1.5188; llama.cpp PPL 1.4815; mean KLD 0.001943; median 0.000065; p99 0.017322; max 0.017496; same top-1 98.41%; 5.4 s
+
+DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q4_K_M.gguf
+     128 /tmp/q8-dense-A.ids
+     128 /tmp/q8-dense-B.ids
+87c4460705e031d4554de1c83b47fd924e5405ac  /tmp/q8-dense-A.ids
+87c4460705e031d4554de1c83b47fd924e5405ac  /tmp/q8-dense-B.ids
+== A
+chunk 0: ppl 2.2088 (llama.cpp 2.2148) mean KLD 0.000130 same top 100.00%
+positions 63; Ferrum PPL 2.2088; llama.cpp PPL 2.2148; mean KLD 0.000130; median 0.000011; p99 0.000919; max 0.001262; same top-1 100.00%; 3.3 s
+== B
+chunk 0: ppl 2.2088 (llama.cpp 2.2148) mean KLD 0.000130 same top 100.00%
+positions 63; Ferrum PPL 2.2088; llama.cpp PPL 2.2148; mean KLD 0.000130; median 0.000011; p99 0.000919; max 0.001262; same top-1 100.00%; 3.3 s
+
+hybrid_kernels MODEL 1 500 (HC lines only, effective weight GB/s)
+CPU preflight passed: peak total 192.0% of one core; largest process 49.9% of one core.
+== A
+output_hc_up q8_0 [8192x256]                  24.2 us     92.2 GB/s
+hc_down q8_0 [256x8192]                        8.6 us    260.5 GB/s
+hc_up q6_k [8192x256]                         12.7 us    135.7 GB/s
+CPU preflight passed: peak total 194.0% of one core; largest process 49.9% of one core.
+== B
+output_hc_up q8_0 [8192x256]                  15.5 us    144.1 GB/s
+hc_down q8_0 [256x8192]                        8.8 us    252.1 GB/s
+hc_up q6_k [8192x256]                         12.5 us    137.4 GB/s
+CPU preflight passed: peak total 183.5% of one core; largest process 49.4% of one core.
+== B
+output_hc_up q8_0 [8192x256]                  15.6 us    143.1 GB/s
+hc_down q8_0 [256x8192]                        8.7 us    254.7 GB/s
+hc_up q6_k [8192x256]                         12.6 us    136.3 GB/s
+CPU preflight passed: peak total 205.0% of one core; largest process 47.9% of one core.
+== A
+output_hc_up q8_0 [8192x256]                  24.2 us     92.2 GB/s
+hc_down q8_0 [256x8192]                        8.7 us    255.1 GB/s
+hc_up q6_k [8192x256]                         12.7 us    135.9 GB/s
+CPU preflight passed: peak total 214.0% of one core; largest process 48.9% of one core.
+== A
+output_hc_up q8_0 [8192x256]                  23.9 us     93.2 GB/s
+hc_down q8_0 [256x8192]                        8.9 us    250.4 GB/s
+hc_up q6_k [8192x256]                         12.9 us    133.7 GB/s
+CPU preflight passed: peak total 197.0% of one core; largest process 48.9% of one core.
+== B
+output_hc_up q8_0 [8192x256]                  15.5 us    144.1 GB/s
+hc_down q8_0 [256x8192]                        9.2 us    243.4 GB/s
+hc_up q6_k [8192x256]                         12.7 us    135.7 GB/s
+CPU preflight passed: peak total 195.5% of one core; largest process 49.9% of one core.
+== B
+output_hc_up q8_0 [8192x256]                  15.6 us    142.9 GB/s
+hc_down q8_0 [256x8192]                        8.8 us    252.7 GB/s
+hc_up q6_k [8192x256]                         12.6 us    136.4 GB/s
+CPU preflight passed: peak total 193.0% of one core; largest process 48.4% of one core.
+== A
+output_hc_up q8_0 [8192x256]                  23.9 us     93.1 GB/s
+hc_down q8_0 [256x8192]                        8.6 us    258.1 GB/s
+hc_up q6_k [8192x256]                         12.6 us    136.3 GB/s

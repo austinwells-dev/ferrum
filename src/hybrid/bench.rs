@@ -74,7 +74,13 @@ impl HybridModel {
     ) -> Result<Vec<(String, f64, f64)>> {
         let mut seen = std::collections::BTreeSet::new();
         let mut mats: Vec<(&str, &Matrix)> = vec![("output", &self.weights.output)];
+        if let Some(head) = &self.weights.hc_head {
+            mats.push(("output_hc_up", &head.up));
+        }
         for layer in self.weights.layers.iter().take(4) {
+            if let Some(pair) = &layer.hc {
+                mats.extend([("hc_down", &pair[0].down), ("hc_up", &pair[0].up)]);
+            }
             match &layer.mixer {
                 Mixer::Attention(a) => {
                     mats.extend([("attn_q", &a.q), ("attn_k", &a.k), ("attn_o", &a.o)])
